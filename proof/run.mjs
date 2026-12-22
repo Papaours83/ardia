@@ -1,5 +1,5 @@
 import { spawn, spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, renameSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import net from "node:net";
 import { tmpdir } from "node:os";
@@ -9,8 +9,9 @@ const launcher = process.env.ARDIA_PROOF_APP;
 const out = process.env.ARDIA_PROOF_OUT;
 const side = process.env.ARDIA_PROOF_SIDE;
 if (!["before", "after"].includes(side)) throw new Error("ARDIA_PROOF_SIDE is before or after");
-const closeAt = (process.env.ARDIA_PROOF_CLOSE ?? "20,20").split(",").map(Number);
-const returnAt = (process.env.ARDIA_PROOF_RETURN ?? "56,20").split(",").map(Number);
+const closeButton = { name: "close button", from: "right", x: 27, y: 26 };
+const returnButton = { name: "return button", from: "left", x: 26, y: 26 };
+const font = "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf";
 const root = mkdtempSync(join(tmpdir(), "ardia-pip-"));
 const data = join(root, "config", "ardia-pip");
 mkdirSync(data, { recursive: true });
@@ -90,12 +91,16 @@ async function clickPage(id) {
   const at = box(id);
   await click(at.left + Math.round(at.width * 0.6), at.top + Math.round(at.height * 0.75));
 }
-async function clickButton(id, [fromRight, fromTop]) {
+function caption(text) {
+  writeFileSync(join(out, `${side}-caption.part`), text);
+  renameSync(join(out, `${side}-caption.part`), join(out, `${side}-caption.txt`));
+}
+async function clickButton(id, button) {
   const at = box(id);
   x("mousemove", at.left + Math.round(at.width / 2), at.top + Math.round(at.height / 2));
   await wait(600);
   shot(`hover-${Date.now()}`);
-  await click(at.left + at.width - fromRight, at.top + fromTop);
+  await click(button.from === "right" ? at.left + at.width - button.x : at.left + button.x, at.top + button.y);
 }
 async function newWindow(before, what) {
   return until(() => [...shown()].find((id) => !before.has(id) && box(id).width > 100), 20, what);
@@ -163,53 +168,80 @@ async function popOut(tab) {
   return id;
 }
 
-async function controlScene() {
-  say("control: a video window with no document window before it");
+async function controlScene(button) {
+  say(`control: a video window with no document window before it, ${button.name}`);
   const b = await open("video", "Tab B");
   const video = await popOut(b);
-  await clickButton(video, closeAt);
+  await clickButton(video, button);
   const worked = await isGone(video, 5);
-  shot("control");
+  shot(`control-${button.name.replaceAll(" ", "-")}`);
+  if (worked) await titled("Tab B has its video back");
   await ask("windows.close", { window: b.state });
-  if (!worked) throw new Error("the control click missed the close button: look at the hover picture and set ARDIA_PROOF_CLOSE");
-  say("PASS  the click reaches the close button");
+  if (!worked) throw new Error(`the control click missed the ${button.name}: look at the hover picture`);
+  say(`PASS  the click reaches the ${button.name}`);
+  await wait(800);
 }
-async function bugScene(name, button) {
-  say(`scene: ${name}`);
+async function bugScene(button) {
+  const began = Date.now();
+  const at = (seconds) => wait(Math.max(0, began + seconds * 1000 - Date.now()));
+  say(`scene: ${button.name}`);
+  caption("1. Tab A opens a document Picture in Picture window");
   const a = await open("document", "Tab A");
   const before = shown();
   await clickPage(a.id);
   await titled("Tab A opened it");
   const documentWindow = await newWindow(before, "the document window");
-  await wait(1200);
+  await at(5);
+  caption("2. Tab A closes that window");
   await clickPage(a.id);
   check(await isGone(documentWindow, 5), "the document window closes");
+  await at(8);
+  caption("3. Tab B pops its video out");
   const b = await open("video", "Tab B");
   const video = await popOut(b);
+  await at(14);
+  caption("4. Tab A is closed");
   await ask("windows.close", { window: a.state });
   say("tab A is closed");
-  await wait(1500);
+  await at(17);
+  caption(`5. Click the video window's ${button.name}`);
   await clickButton(video, button);
   const closed = await isGone(video, 5);
-  shot(name.replaceAll(" ", "-"));
-  check(closed === (side === "after"), `${name}: the video window ${closed ? "closed" : "is still there after 5 s"}`);
+  shot(button.name.replaceAll(" ", "-"));
+  check(closed === (side === "after"), `${button.name}: the video window ${closed ? "closed" : "is still there after 5 s"}`);
+  if (closed) {
+    const back = await titled("Tab B has its video back").then(() => true, () => false);
+    check(back, `${button.name}: the video is back in its tab`);
+  }
+  caption(`5. Click the video window's ${button.name}: ${closed ? "it closes" : "nothing happens"}`);
+  await at(25);
   await ask("windows.close", { window: b.state }).catch(() => {});
   await isGone(video, 5);
+  await at(27);
 }
 
-const recorder = spawn("ffmpeg", ["-hide_banner", "-loglevel", "warning", "-y", "-framerate", "30", ...grab, "-c:v", "libx264", "-preset", "ultrafast", "-crf", "20", "-pix_fmt", "yuv420p", `${side}.mp4`], { cwd: out, stdio: ["pipe", "inherit", "inherit"] });
+let recorder = null;
+const film = () => {
+  caption(`Picture in Picture, ${side} the fix`);
+  recorder = spawn("ffmpeg", ["-hide_banner", "-loglevel", "warning", "-y", "-framerate", "30", ...grab, "-vf", `drawtext=fontfile=${font}:textfile=${side}-caption.txt:reload=1:expansion=none:fontcolor=white:fontsize=22:box=1:boxcolor=black@0.7:boxborderw=8:x=12:y=8`, "-c:v", "libx264", "-preset", "ultrafast", "-crf", "20", "-pix_fmt", "yuv420p", `${side}.mp4`], { cwd: out, stdio: ["pipe", "inherit", "inherit"] });
+};
 try {
   await start();
-  await controlScene();
-  await bugScene("close button", closeAt);
-  await bugScene("return button", returnAt);
+  await controlScene(closeButton);
+  await controlScene(returnButton);
+  film();
+  await wait(1000);
+  await bugScene(closeButton);
+  await bugScene(returnButton);
 } catch (problem) {
   shot("problem");
   check(false, problem.message);
 } finally {
-  const ended = new Promise((done) => recorder.once("exit", done));
-  recorder.stdin.end("q");
-  await Promise.race([ended, wait(15_000)]);
+  if (recorder) {
+    const ended = new Promise((done) => recorder.once("exit", done));
+    recorder.stdin.end("q");
+    await Promise.race([ended, wait(15_000)]);
+  }
   try { process.kill(-app.pid, "SIGKILL"); } catch {}
   server.close();
 }
