@@ -506,7 +506,10 @@ pub fn install(
     }
     {
         let coordinator = coordinator.clone();
-        cx.on_session_end_query(move || coordinator.save_before_the_session_ends());
+        cx.on_session_end(move |step| match step {
+            gpui::SessionEnd::Asked => coordinator.save_before_the_session_ends(),
+            gpui::SessionEnd::Cancelled => log::info!("the system session goes on"),
+        });
     }
     watch_closed_windows(coordinator.clone(), cx);
     if crate::hidden_frames::nudges_hidden_windows(coordinator.config().background) {
