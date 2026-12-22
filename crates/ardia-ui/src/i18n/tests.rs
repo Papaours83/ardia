@@ -29,7 +29,6 @@ fn traditional_chinese_and_other_tags_fall_back_to_english() {
         "en-US",
         "en",
         "ja-JP",
-        "fr",
         "",
         "C",
         "POSIX",
@@ -246,4 +245,75 @@ fn rust_literals_unescape_like_the_compiler() {
     );
     assert_eq!(rust_literal("\"a \\\"b\\\"\"").as_deref(), Some("a \"b\""));
     assert_eq!(rust_literal("name").as_deref(), None);
+}
+
+#[test]
+fn french_tags_pick_french() {
+    for tag in ["fr", "fr-FR", "fr-CA", "fr-BE", "fr_FR.UTF-8", "FR-ch"] {
+        assert_eq!(locale_for_tag(tag), Locale::French, "{tag}");
+    }
+    for tag in ["en-FR", "frr", "de-FR"] {
+        assert_eq!(locale_for_tag(tag), Locale::English, "{tag}");
+    }
+}
+
+#[test]
+fn french_is_picked_by_the_language_setting() {
+    assert_eq!(resolve(Language::French, || Locale::English), Locale::French);
+    assert_eq!(resolve(Language::System, || Locale::French), Locale::French);
+    assert_eq!(resolve(Language::English, || Locale::French), Locale::English);
+    with_locale(Locale::English, || {
+        assert!(sync(Language::French));
+        assert_eq!(active(), Locale::French);
+        assert!(sync(Language::English));
+    });
+}
+
+#[test]
+fn french_translates_known_copy_and_passes_unknown_text_through() {
+    with_locale(Locale::French, || {
+        assert_eq!(t("Settings"), "Paramètres");
+        assert_eq!(tr("a tab named by the user"), "a tab named by the user");
+    });
+    assert_eq!(active(), Locale::English);
+}
+
+#[test]
+fn the_french_table_parses_with_no_empty_or_untrimmed_translations() {
+    let parsed: HashMap<String, String> =
+        serde_json::from_str(FR_SOURCE).expect("fr.json parses");
+    assert!(parsed.len() > 1000, "{} entries", parsed.len());
+    for (english, french) in &parsed {
+        assert!(!english.is_empty());
+        assert!(!french.trim().is_empty(), "{english:?} has no translation");
+        assert_eq!(
+            english.starts_with(char::is_whitespace),
+            french.starts_with(char::is_whitespace),
+            "{english:?} -> {french:?} leading space"
+        );
+        assert_eq!(
+            english.ends_with(char::is_whitespace),
+            french.ends_with(char::is_whitespace),
+            "{english:?} -> {french:?} trailing space"
+        );
+    }
+}
+
+#[test]
+fn every_french_translation_keeps_its_placeholders() {
+    for (english, french) in entries(Locale::French) {
+        assert_eq!(placeholders(english), placeholders(french), "{english:?} -> {french:?}");
+    }
+}
+
+#[test]
+fn french_covers_every_chinese_string() {
+    let french: std::collections::HashSet<&str> =
+        entries(Locale::French).into_iter().map(|(english, _)| english).collect();
+    let missing: Vec<&str> = entries(Locale::SimplifiedChinese)
+        .into_iter()
+        .map(|(english, _)| english)
+        .filter(|english| !french.contains(english))
+        .collect();
+    assert!(missing.is_empty(), "missing French for {missing:?}");
 }

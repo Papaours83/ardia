@@ -646,6 +646,7 @@ pub const LANGUAGES: Options = &[
     ("system", "System default"),
     ("en", "English"),
     ("zh-Hans", "简体中文"),
+    ("fr", "Français"),
 ];
 const SUGGEST: Options = &[
     ("searchSuggestions", "Searches"),
@@ -1468,12 +1469,16 @@ fn row_words_in(locale: crate::i18n::Locale) -> Vec<RowWords> {
 fn row_words() -> &'static [RowWords] {
     static ENGLISH: std::sync::OnceLock<Vec<RowWords>> = std::sync::OnceLock::new();
     static CHINESE: std::sync::OnceLock<Vec<RowWords>> = std::sync::OnceLock::new();
+    static FRENCH: std::sync::OnceLock<Vec<RowWords>> = std::sync::OnceLock::new();
     match crate::i18n::active() {
         crate::i18n::Locale::English => {
             ENGLISH.get_or_init(|| row_words_in(crate::i18n::Locale::English))
         }
         crate::i18n::Locale::SimplifiedChinese => {
             CHINESE.get_or_init(|| row_words_in(crate::i18n::Locale::SimplifiedChinese))
+        }
+        crate::i18n::Locale::French => {
+            FRENCH.get_or_init(|| row_words_in(crate::i18n::Locale::French))
         }
     }
 }
