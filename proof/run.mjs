@@ -133,6 +133,7 @@ async function scene() {
   await wait(1000);
   await click(...field_at());
   holder("after a click in the page");
+  x("mousemove", 95, 700);
   await wait(500);
   x("type", "--delay", 80, "works");
   await wait(1000);
