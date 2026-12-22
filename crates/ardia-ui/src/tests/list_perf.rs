@@ -1,7 +1,8 @@
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use ardia_state::DownloadId;
-use ardia_state::downloads::{Download, DownloadState};
+use ardia_state::downloads::{Download, DownloadList, DownloadState};
 use ardia_state::history::HistoryEntry;
 use ardia_state::{Action, ProfileId};
 use gpui::AppContext;
@@ -199,6 +200,31 @@ fn downloads_case(cx: &mut TestAppContext, n: usize) -> Duration {
     frame_cost(cx, browser.handle.into())
 }
 
+fn download_tick_case(cx: &mut TestAppContext, n: usize) -> Duration {
+    let browser = Browser::open(cx);
+    let mut state = (*browser.host.store().snapshot()).clone();
+    let mut list = DownloadList::default();
+    for i in 0..n {
+        let mut row = download(i);
+        row.state = DownloadState::Finished;
+        list.upsert(row);
+    }
+    let mut active = download(n);
+    active.state = DownloadState::Downloading;
+    let mut samples = Vec::new();
+    for tick in 0..400 {
+        active.received = f64::from(tick);
+        list.upsert(active.clone());
+        state.downloads = Arc::new(list.clone());
+        let at = Instant::now();
+        let shown = crate::pages::downloads::shown_downloads(&state, &browser.window);
+        samples.push(at.elapsed());
+        assert_eq!(shown.items.len(), n + 1);
+    }
+    samples.sort();
+    samples[samples.len() / 2]
+}
+
 fn tab_menu_case(cx: &mut TestAppContext, tabs: usize) -> Duration {
     let browser = Browser::open(cx);
     for i in 0..tabs {
@@ -350,6 +376,15 @@ fn list_perf_downloads(cx: &mut TestAppContext) {
     for n in [10, 1_000] {
         let cost = downloads_case(cx, n);
         report("downloads", n, cost);
+    }
+}
+
+#[gpui::test]
+#[ignore = "@mantrakp04 until 2027-02-28: opt-in list timing measurement, cargo test --release -p ardia-ui -- --ignored, #10628"]
+fn list_perf_download_ticks(cx: &mut TestAppContext) {
+    for n in [10, 1_000, 5_000] {
+        let cost = download_tick_case(cx, n);
+        report("download-tick", n, cost);
     }
 }
 
