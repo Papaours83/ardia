@@ -607,6 +607,11 @@ pub fn is_open(window: &str) -> bool {
     OPEN.with(|o| o.borrow().contains_key(window))
 }
 
+#[cfg(test)]
+pub(crate) fn query(window: &str) -> Option<String> {
+    OPEN.with(|o| o.borrow().get(window).map(|search| search.query.clone()))
+}
+
 pub fn close(window: &str) {
     OPEN.with(|o| o.borrow_mut().remove(window));
     virtual_list::forget(&list_key(window));
@@ -622,7 +627,14 @@ fn chosen_msg(row: &Row, window: &WindowId) -> Msg {
     }
 }
 
-pub fn open(view: &BrowserWindowView, window: &mut Window, cx: &mut Context<BrowserWindowView>) {
+pub fn open(
+    view: &mut BrowserWindowView,
+    window: &mut Window,
+    cx: &mut Context<BrowserWindowView>,
+) {
+    view.close_panel_for_overlay(window, cx);
+    view.ui.menu = None;
+    view.close_sidebar_editors_and_switcher();
     let key = view.window_id.as_str().to_owned();
     if is_open(&key) {
         if let Some(input) = OPEN.with(|o| o.borrow().get(&key).map(|s| s.input.clone())) {

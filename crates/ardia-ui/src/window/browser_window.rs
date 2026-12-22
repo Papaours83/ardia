@@ -2235,6 +2235,7 @@ impl BrowserWindowView {
             self.close_panel(window, cx);
             return;
         }
+        self.close_sidebar_overlays();
         let host = self.host.clone();
         let hero =
             crate::omnibox::hero::hero_shown_beside(&self.state, self.window_id.as_str(), |tab| {
@@ -2319,6 +2320,21 @@ impl BrowserWindowView {
         self.apply_store(next, revision, Topics::CHROME, draw, window, cx);
     }
 
+    pub(crate) fn close_sidebar_editors_and_switcher(&self) {
+        let key = self.window_id.as_str();
+        crate::sidebar::icon_picker::close(key);
+        crate::sidebar::tile_letters::open(key, None);
+        crate::sidebar::tab_switcher::cancel(key);
+    }
+
+    fn close_sidebar_overlays(&self) {
+        let key = self.window_id.as_str();
+        if crate::sidebar::search_tabs::is_open(key) {
+            crate::sidebar::search_tabs::close(key);
+        }
+        self.close_sidebar_editors_and_switcher();
+    }
+
     fn prepare_panel(
         &mut self,
         text: String,
@@ -2327,6 +2343,7 @@ impl BrowserWindowView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.close_sidebar_overlays();
         let variant = crate::omnibox::hero::panel_variant(
             &self.state,
             self.window_id.as_str(),
@@ -2366,16 +2383,27 @@ impl BrowserWindowView {
     }
 
     pub(crate) fn close_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_panel_inner(true, window, cx);
+    }
+
+    pub(crate) fn close_panel_for_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_panel_inner(false, window, cx);
+    }
+
+    fn close_panel_inner(&mut self, refocus: bool, window: &mut Window, cx: &mut Context<Self>) {
         if !self.panel.is_open() || self.panel.is_hero() {
             return;
         }
         self.panel.close();
+        self.last_bar = None;
         self.host.dispatch(Action::SetCommandBar {
             window: self.window_id.clone(),
             state: CommandBarState::default(),
         });
         self.hint_copy_url_after_bar(window, cx);
-        self.refocus_page(window, cx);
+        if refocus {
+            self.refocus_page(window, cx);
+        }
         self.on_store(Topics::CHROME, window, cx);
     }
 
