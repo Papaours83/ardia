@@ -1,0 +1,45 @@
+note 1. Two pages with a text field
+open file:///D:/a/ardia/ardia/film-windows/a.html
+wait 2.5
+open file:///D:/a/ardia/ardia/film-windows/b.html
+wait 2.5
+click 620,420
+wait 0.5
+type works
+wait 1
+control list_tabs {}
+note 2. Open Downloads, then switch to the other tab
+key ctrl+j
+wait 1.5
+shot downloads
+control eval_command {"command":"previousTab"}
+wait 1.5
+shot switched
+note 3. Close Downloads with Escape
+key escape
+wait 1.5
+shot closed
+note 4. Type, without clicking the page
+type hello
+wait 1.5
+shot typed
+control list_tabs {}
+wait 1
+note 5. A page that is replaced by another one while Downloads is open
+open file:///D:/a/ardia/ardia/film-windows/c.html
+wait 2
+click 620,420
+wait 0.5
+key ctrl+j
+wait 1
+shot downloads2
+wait 8
+shot replaced
+key escape
+wait 1.5
+note 6. Type, without clicking the page
+type again
+wait 1.5
+shot typed2
+control list_tabs {}
+wait 1
