@@ -51,7 +51,7 @@ writeFileSync(
   `#!/bin/bash
 echo "$*" >> "${ghLog}"
 case "$*" in
-  "auth status") [ -n "$FAKE_GH_SIGNED_IN" ] ;;
+  "auth status") [ -z "$FAKE_GH_QUOTA_SPENT" ] || { echo "The token in keyring is invalid. Error: HTTP 403: API rate limit exceeded for user ID 1." >&2; exit 1; }; [ -n "$FAKE_GH_SIGNED_IN" ] ;;
   *dispatches*) echo '{"workflow_run_id": 5150, "html_url": "https://example.invalid/runs/5150"}' ;;
   "api graphql"*) [ -z "$FAKE_GH_NO_CACHE" ] && echo '{"data":{"rateLimit":{"cost":1,"remaining":4999},"recent":{"nodes":[]}}}' || exit 1 ;;
   *"actions/runs?per_page=50") [ -z "$FAKE_GH_NO_CACHE" ] || exit 1; echo '{"workflow_runs":[{"id":5150,"path":".github/workflows/agent-check.yml","event":"workflow_dispatch","head_branch":"main","status":"completed","conclusion":"'"$FAKE_GH_CONCLUSION"'"}]}' ;;
@@ -1017,4 +1017,15 @@ test("a CI run waits for the release lane before it pushes or dispatches anythin
   } finally {
     rmSync(lane, { force: true });
   }
+});
+
+test("a used up API quota is named, not mistaken for being signed out", { skip: !canLock && "needs lockf or flock" }, () => {
+  const run = (options, extra = {}) => spawnSync(runScript, [...options, "--", "true"], { cwd: repo, env: env({ FAKE_GH_QUOTA_SPENT: "1", ...extra }), encoding: "utf8", timeout: 60_000 });
+  const ci = run(["--ci"]);
+  assert.equal(ci.status, 75);
+  assert.match(ci.stderr, /API quota is used up \(gh is signed in, don't sign in again\), so CI can't take it; try again when it resets/);
+  const here = run([], { FAKE_POWER: "Battery Power", AC_RUN_HOSTS: "" });
+  assert.equal(here.status, 0, here.stderr);
+  assert.match(here.stderr, /API quota is used up .* waiting for a slot here instead/);
+  assert.doesNotMatch(ci.stderr + here.stderr, /isn't signed in/);
 });
