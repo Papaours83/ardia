@@ -1,4 +1,5 @@
-use std::time::Duration;
+use std::sync::mpsc::sync_channel;
+use std::time::{Duration, Instant};
 
 use ardia_fs::durable::Ended;
 use ardia_state::BrowserStore;
@@ -54,7 +55,43 @@ pub(super) fn then_answer(app: &AppCoordinator, id: u64) {
     }
 }
 
-pub(crate) fn end_state_files_by(app: &AppCoordinator, deadline: std::time::Instant) -> Settled {
+fn save_everything_by(app: &AppCoordinator, deadline: Instant) -> bool {
+    let left = || deadline.saturating_duration_since(Instant::now());
+    app.store.flush_before_quit(left());
+    app.flush_all_deferred_visits();
+    let session = app.store.flush_before_quit(left());
+    let state_files = ardia_fs::durable::flush(left());
+    session && state_files
+}
+
+pub(super) fn before_the_session_ends(app: &AppCoordinator) {
+    if app.store.is_shut_down() {
+        return;
+    }
+    let deadline = Instant::now() + SAVE_LIMIT;
+    let me = app.weak();
+    let (done, answer) = sync_channel(1);
+    let started =
+        crate::counted::thread_under("ardia-session-save", crate::counted::token(), move || {
+            if let Some(app) = me.upgrade() {
+                let _ = done.send(save_everything_by(&app, deadline));
+            }
+        });
+    let saved = match started {
+        Ok(()) => answer
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .unwrap_or(false),
+        Err(problem) => {
+            log::warn!("the session is saved on the main thread: {problem}");
+            finish_session(&app.store)
+        }
+    };
+    if !saved {
+        log::warn!("not everything was saved before the system session ends");
+    }
+}
+
+pub(crate) fn end_state_files_by(app: &AppCoordinator, deadline: Instant) -> Settled {
     let Some(folder) = app.config.data_dir.as_deref() else {
         return Settled::DONE;
     };

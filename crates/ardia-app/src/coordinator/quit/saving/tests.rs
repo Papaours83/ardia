@@ -162,3 +162,41 @@ fn a_late_save_after_the_engine_committed_keeps_the_committed_quit() {
     );
     quit.resume.send(()).unwrap();
 }
+
+#[test]
+fn a_session_that_may_end_saves_even_if_windows_asks_while_the_main_thread_holds_the_app_lock() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, _) = BrowserStore::open(DataDir::new(dir.path()), LoadOptions::default()).unwrap();
+    let store = Arc::new(store);
+    let engine = Arc::new(MockBrowserEngine::started());
+    let app = AppCoordinator::new(store.clone(), engine, CoordinatorConfig::default());
+    app.start();
+    app.pump();
+    assert!(store.flush(GIVE_UP));
+    open_window(&app);
+    let windows = store.snapshot().windows.len();
+    {
+        let _held = app.bridge.lock();
+        let asked = Instant::now();
+        app.save_before_the_session_ends();
+        assert!(
+            asked.elapsed() < super::SAVE_LIMIT * 2,
+            "the wait has a limit"
+        );
+    }
+    let (reopened, _) = BrowserStore::open(
+        DataDir::new(copy_of_the_session(dir.path()).path()),
+        LoadOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(reopened.snapshot().windows.len(), windows);
+    open_window(&app);
+    assert_eq!(store.snapshot().windows.len(), windows + 1);
+    assert!(store.flush(GIVE_UP));
+}
+
+fn copy_of_the_session(from: &std::path::Path) -> tempfile::TempDir {
+    let copy = tempfile::tempdir().unwrap();
+    std::fs::copy(from.join("session.json"), copy.path().join("session.json")).unwrap();
+    copy
+}
