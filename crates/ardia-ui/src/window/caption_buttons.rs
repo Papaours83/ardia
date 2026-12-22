@@ -131,7 +131,7 @@ pub fn lay_out_as(layout: Option<Option<WindowButtonLayout>>) {
 }
 
 pub fn style_choosable(platform: Platform) -> bool {
-    platform == Platform::Linux
+    matches!(platform, Platform::Linux | Platform::Windows)
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -219,7 +219,10 @@ pub fn titled_by_desktop(window: &Window) -> bool {
 
 pub fn sides(platform: Platform, maximized: bool, frame: WindowFrame) -> Sides {
     let (style, layout) = match platform {
-        Platform::Windows => (WindowButtons::Native, None),
+        Platform::Windows => match style() {
+            WindowButtons::TrafficLights => (WindowButtons::TrafficLights, None),
+            WindowButtons::Native | WindowButtons::Hidden => (WindowButtons::Native, None),
+        },
         Platform::Linux if frame.titled_by_desktop => (WindowButtons::Hidden, None),
         Platform::Linux => (style(), desktop_layout()),
         Platform::Mac => return Sides::default(),
@@ -302,6 +305,9 @@ pub fn placement(platform: Platform, spot: Spot, maximized: bool, frame: WindowF
     let sides = sides(platform, maximized, frame);
     match platform {
         Platform::Mac => Placement::default(),
+        Platform::Windows if lights(&sides.trailing) => {
+            trailing_placement(sides.trailing, spot)
+        }
         Platform::Windows => {
             let shown = sides.all();
             let mut row = vec![Control::Menu];

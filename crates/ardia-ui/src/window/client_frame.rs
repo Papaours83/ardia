@@ -59,6 +59,9 @@ pub fn desktop_shapes_windows() -> bool {
 }
 
 pub fn wanted_decorations(style: WindowButtons) -> WindowDecorations {
+    if cfg!(target_os = "windows") {
+        return WindowDecorations::Client;
+    }
     match style {
         WindowButtons::Hidden => WindowDecorations::Server,
         WindowButtons::Native | WindowButtons::TrafficLights => WindowDecorations::Client,
