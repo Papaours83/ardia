@@ -713,6 +713,12 @@ pub fn traffic_light(
         .items_center()
         .justify_center()
         .occlude();
+    // On Windows the system acts on caption clicks (see `clicked_by_the_app`), so a light must
+    // name its caption area like the native buttons do, or a click on it does nothing.
+    let light = match control.area() {
+        Some(area) if platform() == Platform::Windows => light.window_control_area(area),
+        _ => light,
+    };
     takes_clicks(light, control, close_with)
         .child(
             gpui::svg()
