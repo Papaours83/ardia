@@ -63,6 +63,15 @@ async function click(left, top) {
   await wait(700);
   x("click", 1);
 }
+function field_at() {
+  const id = x("getactivewindow");
+  const shape = Object.fromEntries(x("getwindowgeometry", "--shell", id).split("\n").map((line) => line.split("=")));
+  const [left, top, width, height] = ["X", "Y", "WIDTH", "HEIGHT"].map((key) => Number(shape[key]));
+  say(`INFO  the active window is ${id} at ${left},${top}, ${width}x${height}`);
+  if (!width) throw new Error("no active window");
+  return [Math.round(left + 190 + (width - 190) / 2), Math.round(top + 74 + (height - 60) / 2)];
+}
+const holder = (when) => say(`INFO  ${when}: X keyboard focus ${x("getwindowfocus", "-f")}, active window ${x("getactivewindow")}`);
 function caption(text) {
   writeFileSync(join(out, `${side}-caption.part`), text);
   renameSync(join(out, `${side}-caption.part`), join(out, `${side}-caption.txt`));
@@ -122,7 +131,8 @@ async function scene() {
   await ask("tabs.navigate", { tab: tab.id, url: `${site}/first` });
   await until(async () => (await read()).title === "First page: empty", 20, "the first page");
   await wait(1000);
-  await click(730, 495);
+  await click(...field_at());
+  holder("after a click in the page");
   await wait(500);
   x("type", "--delay", 80, "works");
   await wait(1000);
@@ -133,9 +143,12 @@ async function scene() {
   caption("2. Type an address, press Enter, open Downloads while it loads");
   x("key", "ctrl+l");
   await wait(700);
+  holder("with the address bar open");
   x("type", "--delay", 40, `${site.slice(7)}/slow`);
   await wait(700);
   shot("address");
+  const kept = (await read()).title;
+  check(kept === "First page: works", `Control: an address typed in the address bar stays out of the page, its title is ${JSON.stringify(kept)}`);
   x("key", "Return");
   await until(() => release, 15, "the slow request");
   await wait(500);
@@ -153,6 +166,7 @@ async function scene() {
   x("key", "Escape");
   await wait(1500);
   shot("closed");
+  holder("after Downloads closed");
   await at(21);
   caption("5. Type, without clicking the page");
   x("type", "--delay", 120, "hello");
