@@ -211,11 +211,48 @@ fn intro_seconds(tab: &TabId, fresh: bool) -> f64 {
             });
         }
         let start = fresh.then(motion_clock::now);
+        log::warn!(
+            "ntp-intro-trace miss tab={} fresh={}",
+            tab.as_str(),
+            fresh
+        );
         starts.insert(tab.clone(), start);
         start.map_or(f64::INFINITY, |start| {
             motion_clock::since(start).as_secs_f64()
         })
     })
+}
+
+thread_local! {
+    static LAST_MARK: std::cell::RefCell<Option<(TabId, f64, f32, f32)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+fn trace_mark_render(tab: &TabId, seconds: f64, at: Rect) {
+    LAST_MARK.with(|last| {
+        let mut last = last.borrow_mut();
+        let report = match last.as_ref() {
+            None => true,
+            Some((was, was_seconds, was_x, was_y)) => {
+                was != tab
+                    || (seconds < INTRO_LENGTH && seconds + 0.05 < *was_seconds)
+                    || (seconds < INTRO_LENGTH && *was_seconds >= INTRO_LENGTH)
+                    || (was_x - at.x).abs() > 0.5
+                    || (was_y - at.y).abs() > 0.5
+            }
+        };
+        if report {
+            log::warn!(
+                "ntp-intro-trace render tab={} seconds={:.3} at=({:.1},{:.1}) was={:?}",
+                tab.as_str(),
+                seconds,
+                at.x,
+                at.y,
+                last.as_ref().map(|(t, s, x, y)| (t.as_str().to_owned(), *s, *x, *y))
+            );
+        }
+        *last = Some((tab.clone(), seconds, at.x, at.y));
+    });
 }
 
 fn fresh(tab: &Tab) -> bool {
@@ -247,6 +284,7 @@ impl RenderOnce for Mark {
         if seconds < INTRO_LENGTH {
             window.request_animation_frame();
         }
+        trace_mark_render(&self.tab, seconds, self.at);
         let frames = window.use_keyed_state(
             gpui::SharedString::from(format!("ntp-mark:{}", self.tab.as_str())),
             cx,
@@ -266,6 +304,9 @@ impl RenderOnce for Mark {
                 state.pending = None;
                 state.shown = Some([sun, back, front]);
             });
+        }
+        if frames.read(cx).shown.is_none() {
+            log::warn!("ntp-intro-trace no-frames tab={}", self.tab.as_str());
         }
         div()
             .id("ntp-mark")
