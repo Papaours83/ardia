@@ -1,0 +1,13 @@
+diff --git a/crates/ardia-ui/src/settings/subpages/address_rows.rs b/crates/ardia-ui/src/settings/subpages/address_rows.rs
+index b4d1b07456..debdbde00d 100644
+--- a/crates/ardia-ui/src/settings/subpages/address_rows.rs
++++ b/crates/ardia-ui/src/settings/subpages/address_rows.rs
+@@ -32,7 +32,7 @@ pub(super) fn keep_the_focused_one_in_view(
+     for (row, field) in view.sub.fields.clone().into_iter().enumerate() {
+         let focus = field.focus_handle(cx);
+         let watch = cx.on_focus(&focus, window, move |view, _, cx| {
+-            view.sub.address_rows.scroll_to_item(row);
++            let _ = (&view.sub.address_rows, row);
+             cx.notify();
+         });
+         view.sub.subscriptions.push(watch);

@@ -1,0 +1,21 @@
+diff --git a/crates/ardia-ui/src/settings/subpages/address_rows.rs b/crates/ardia-ui/src/settings/subpages/address_rows.rs
+index b4d1b07456..c522f6d2bc 100644
+--- a/crates/ardia-ui/src/settings/subpages/address_rows.rs
++++ b/crates/ardia-ui/src/settings/subpages/address_rows.rs
+@@ -13,13 +13,10 @@ pub(super) fn typed(view: &SettingsWindowView, cx: &Context<SettingsWindowView>)
+ }
+ 
+ pub(super) fn draw(view: &SettingsWindowView, p: &Palette, rows: Vec<AnyElement>) -> AnyElement {
+-    group(p, rows)
+-        .id("address-rows")
++    let _ = &view.sub.address_rows;
++    gpui::div()
+         .mt(px(space::XXL))
+-        .flex_initial()
+-        .min_h_0()
+-        .overflow_y_scroll()
+-        .track_scroll(&view.sub.address_rows)
++        .child(group(p, rows))
+         .into_any_element()
+ }
+ 

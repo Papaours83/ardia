@@ -1,0 +1,180 @@
+diff --git a/crates/ardia-ui/src/settings/general_subpages.rs b/crates/ardia-ui/src/settings/general_subpages.rs
+index 36cd06a225..0dbaf2b8f3 100644
+--- a/crates/ardia-ui/src/settings/general_subpages.rs
++++ b/crates/ardia-ui/src/settings/general_subpages.rs
+@@ -26,7 +26,7 @@ use crate::settings::memo::{
+     DESCRIBED_ROW_ESTIMATE, Listed, ROW_ESTIMATE, group_piece, grouped_list, wrapped,
+ };
+ use crate::settings::panes;
+-use crate::settings::subpages::{COMMAND, Sheet, TitleLine, header};
++use crate::settings::subpages::{COMMAND, TitleLine, header};
+ use crate::site::model::{
+     BlockerList, ContentBlockerCommand, ContentBlockerView, HiddenElement, hidden_element_title,
+     parse_hiding_filter,
+@@ -1507,7 +1507,7 @@ pub fn run(
+             }
+         }
+         "crash:resetSheet" => {
+-            view.sub.open_editor(Sheet::ResetId { done: None });
++            view.sub.sheet = Some(crate::settings::subpages::Sheet::ResetId { done: None });
+         }
+         "crash:reset" => {
+             let reply = view.host.settings_call(SettingsCall::ResetAnonymousId);
+diff --git a/crates/ardia-ui/src/settings/subpages.rs b/crates/ardia-ui/src/settings/subpages.rs
+index ced617b102..51d21df916 100644
+--- a/crates/ardia-ui/src/settings/subpages.rs
++++ b/crates/ardia-ui/src/settings/subpages.rs
+@@ -137,7 +137,6 @@ pub struct SubState {
+     pub site_problem: Option<(String, String)>,
+     pub engine_pending: Option<ardia_state::settings::EngineMode>,
+     pub(crate) reveal_ticket: u64,
+-    editor: u64,
+     pub(crate) address_rows: gpui::ScrollHandle,
+     pub(crate) list_watch: Option<Subscription>,
+     pub(crate) filters_ticket: u64,
+@@ -152,11 +151,6 @@ impl SubState {
+         self.sheet.is_some()
+     }
+ 
+-    pub(crate) fn open_editor(&mut self, sheet: Sheet) {
+-        self.editor += 1;
+-        self.sheet = Some(sheet);
+-    }
+-
+     pub fn set_style(
+         &self,
+         style: crate::primitives::text_input::InputStyle,
+@@ -1747,9 +1741,9 @@ fn call_from_editor(
+     then: impl FnOnce(&mut SettingsWindowView, Result<Value, String>, &mut Context<SettingsWindowView>)
+     + 'static,
+ ) {
+-    let editor = view.sub.editor;
++    let editor = view.sub.fields.first().cloned();
+     call(view, settings_call, cx, move |view, result, cx| {
+-        if view.sub.editor == editor {
++        if view.sub.fields.first() == editor.as_ref() {
+             then(view, result, cx);
+         }
+     });
+@@ -1819,17 +1813,6 @@ pub(crate) fn open_sheet(
+     fields: &[(&str, String)],
+     window: &mut Window,
+     cx: &mut Context<SettingsWindowView>,
+-) {
+-    view.sub.open_editor(sheet.clone());
+-    change_fields(view, sheet, fields, window, cx);
+-}
+-
+-fn change_fields(
+-    view: &mut SettingsWindowView,
+-    sheet: Sheet,
+-    fields: &[(&str, String)],
+-    window: &mut Window,
+-    cx: &mut Context<SettingsWindowView>,
+ ) {
+     view.sub.fields.clear();
+     view.sub.subscriptions.clear();
+@@ -2081,14 +2064,14 @@ fn save_sheet(
+                 *busy = true;
+                 *error = None;
+             }
+-            let editor = view.sub.editor;
++            let editor = view.sub.fields.first().cloned();
+             let reply = view
+                 .host
+                 .settings_call(SettingsCall::SaveAddress { profile, address });
+             cx.spawn_in(window, async move |this, cx| {
+                 let result = reply.await;
+                 let _ = this.update_in(cx, |view, window, cx| {
+-                    if view.sub.editor != editor
++                    if view.sub.fields.first() != editor.as_ref()
+                         || !matches!(view.sub.sheet, Some(Sheet::Address { .. }))
+                     {
+                         return;
+@@ -2623,7 +2606,7 @@ pub fn run(
+                     ("", saved.username.clone()),
+                     ("", revealed.clone().unwrap_or_default()),
+                 ];
+-                change_fields(
++                open_sheet(
+                     view,
+                     Sheet::Password {
+                         profile: opener,
+@@ -2793,7 +2776,7 @@ fn run_parameterised(
+             return;
+         };
+         view.sub.fields.clear();
+-        view.sub.open_editor(Sheet::Password {
++        view.sub.sheet = Some(Sheet::Password {
+             profile,
+             saved,
+             revealed: None,
+@@ -3281,7 +3264,7 @@ fn reveal_card(
+         profile,
+         id: saved.id.clone(),
+     });
+-    let editor = view.sub.editor;
++    let editor = view.sub.fields.first().cloned();
+     let window_handle = window.window_handle();
+     cx.spawn(async move |this, cx| {
+         let number = reply
+@@ -3292,19 +3275,21 @@ fn reveal_card(
+             .filter(|n| !n.is_empty());
+         let _ = cx.update_window(window_handle, |_, window, cx| {
+             let _ = this.update(cx, |view, cx| {
+-                if view.sub.editor != editor {
++                if view.sub.fields.first() != editor.as_ref() {
+                     return;
+                 }
+                 let Some(Sheet::Card {
+                     saved: Some(open),
+-                    number_shown: false,
+                     month,
+                     year,
+-                    error,
++                    ..
+                 }) = view.sub.sheet.clone()
+                 else {
+                     return;
+                 };
++                if open.id != saved.id {
++                    return;
++                }
+                 let Some(number) = number else {
+                     if let Some(Sheet::Card { error, .. }) = view.sub.sheet.as_mut() {
+                         *error = Some(
+@@ -3315,14 +3300,14 @@ fn reveal_card(
+                     return;
+                 };
+                 let name = field_text(view, 0, cx);
+-                change_fields(
++                open_sheet(
+                     view,
+                     Sheet::Card {
+                         saved: Some(open),
+                         number_shown: true,
+                         month,
+                         year,
+-                        error,
++                        error: None,
+                     },
+                     &[
+                         ("1234 5678 9012 3456", data::format_card_number(&number)),
+@@ -3364,7 +3349,7 @@ fn confirm_then(
+ ) {
+     let answer = view.host.confirm_attached(window, cx, question);
+     let host = view.host.clone();
+-    let editor = view.sub.editor;
++    let editor = view.sub.fields.first().cloned();
+     cx.spawn(async move |this, cx| {
+         if !answer.await.unwrap_or(false) {
+             return;
+@@ -3373,7 +3358,7 @@ fn confirm_then(
+         let reply = host.settings_call(settings_call);
+         let _ = reply.await;
+         let _ = this.update(cx, |view, cx| {
+-            if view.sub.editor == editor {
++            if view.sub.fields.first() == editor.as_ref() {
+                 view.sub.sheet = None;
+                 view.sub.fields.clear();
+             }
