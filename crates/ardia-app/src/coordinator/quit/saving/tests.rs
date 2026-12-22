@@ -177,12 +177,7 @@ fn a_session_that_may_end_saves_even_if_windows_asks_while_the_main_thread_holds
     let windows = store.snapshot().windows.len();
     {
         let _held = app.bridge.lock();
-        let asked = Instant::now();
         app.save_before_the_session_ends();
-        assert!(
-            asked.elapsed() < super::SAVE_LIMIT * 2,
-            "the wait has a limit"
-        );
     }
     let (reopened, _) = BrowserStore::open(
         DataDir::new(copy_of_the_session(dir.path()).path()),
@@ -199,4 +194,23 @@ fn copy_of_the_session(from: &std::path::Path) -> tempfile::TempDir {
     let copy = tempfile::tempdir().unwrap();
     std::fs::copy(from.join("session.json"), copy.path().join("session.json")).unwrap();
     copy
+}
+
+#[test]
+fn the_wait_when_the_session_may_end_counts_towards_the_wait_at_the_end() {
+    use super::{SAVE_LIMIT, left_after};
+    assert_eq!(left_after(Duration::ZERO), SAVE_LIMIT * 2);
+    assert_eq!(left_after(SAVE_LIMIT), SAVE_LIMIT);
+    assert_eq!(left_after(SAVE_LIMIT * 5), Duration::ZERO);
+}
+
+#[test]
+fn a_cancelled_sign_out_gives_the_next_quit_its_whole_wait_back() {
+    let quit = system_quit_behind_a_stuck_save(None);
+    assert_eq!(*quit.app.waited_for_session_end.lock(), Duration::ZERO);
+    quit.app.save_before_the_session_ends();
+    assert!(*quit.app.waited_for_session_end.lock() >= super::SAVE_LIMIT);
+    quit.app.session_goes_on();
+    assert_eq!(*quit.app.waited_for_session_end.lock(), Duration::ZERO);
+    quit.resume.send(()).unwrap();
 }

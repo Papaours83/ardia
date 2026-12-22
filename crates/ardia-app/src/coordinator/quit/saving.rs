@@ -18,8 +18,18 @@ pub(crate) fn finish_session(store: &BrowserStore) -> bool {
 }
 
 pub(super) fn finish(store: &BrowserStore) -> bool {
-    let session = finish_session(store);
-    let state_files = ardia_fs::durable::flush(SAVE_LIMIT);
+    finish_after(store, Duration::ZERO)
+}
+
+fn left_after(waited: Duration) -> Duration {
+    (SAVE_LIMIT * 2).saturating_sub(waited)
+}
+
+pub(super) fn finish_after(store: &BrowserStore, waited: Duration) -> bool {
+    let started = Instant::now();
+    let session = store.flush_before_quit(left_after(waited).min(SAVE_LIMIT));
+    let state_files =
+        ardia_fs::durable::flush(left_after(waited + started.elapsed()).min(SAVE_LIMIT));
     session && state_files
 }
 
@@ -68,7 +78,8 @@ pub(super) fn before_the_session_ends(app: &AppCoordinator) {
     if app.store.is_shut_down() {
         return;
     }
-    let deadline = Instant::now() + SAVE_LIMIT;
+    let asked = Instant::now();
+    let deadline = asked + SAVE_LIMIT;
     let me = app.weak();
     let (done, answer) = sync_channel(1);
     let started =
@@ -86,6 +97,7 @@ pub(super) fn before_the_session_ends(app: &AppCoordinator) {
             finish_session(&app.store)
         }
     };
+    *app.waited_for_session_end.lock() += asked.elapsed();
     if !saved {
         log::warn!("not everything was saved before the system session ends");
     }

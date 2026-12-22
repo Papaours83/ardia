@@ -508,7 +508,7 @@ pub fn install(
         let coordinator = coordinator.clone();
         cx.on_session_end(move |step| match step {
             gpui::SessionEnd::Asked => coordinator.save_before_the_session_ends(),
-            gpui::SessionEnd::Cancelled => log::info!("the system session goes on"),
+            gpui::SessionEnd::Cancelled => coordinator.session_goes_on(),
         });
     }
     watch_closed_windows(coordinator.clone(), cx);
