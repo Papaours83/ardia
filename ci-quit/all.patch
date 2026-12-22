@@ -1,0 +1,961 @@
+diff --git a/crates/ardia-app/src/automation_rules.rs b/crates/ardia-app/src/automation_rules.rs
+index 5aee9189ff6..04baeed4fe0 100644
+--- a/crates/ardia-app/src/automation_rules.rs
++++ b/crates/ardia-app/src/automation_rules.rs
+@@ -667,6 +667,10 @@ pub(crate) mod tests {
+             restored.is_approved(&keys[0]),
+             "the approval saved before the torn write survives"
+         );
++        assert!(ardia_fs::durable::flush_path(
++            &path,
++            std::time::Duration::from_secs(10)
++        ));
+     }
+ 
+     #[test]
+diff --git a/crates/ardia-app/src/coordinator/quit.rs b/crates/ardia-app/src/coordinator/quit.rs
+index c1eae571fbe..01b649ca26f 100644
+--- a/crates/ardia-app/src/coordinator/quit.rs
++++ b/crates/ardia-app/src/coordinator/quit.rs
+@@ -562,7 +562,7 @@ impl AppCoordinator {
+     }
+ 
+     pub fn flush(&self) -> bool {
+-        self.store.is_shut_down() || saving::finish(&self.store)
++        self.store.is_shut_down() || saving::finish(&self.store, self.config.data_dir.as_deref())
+     }
+ }
+ 
+diff --git a/crates/ardia-app/src/coordinator/quit/saving.rs b/crates/ardia-app/src/coordinator/quit/saving.rs
+index c8f0860b20d..204186d11c4 100644
+--- a/crates/ardia-app/src/coordinator/quit/saving.rs
++++ b/crates/ardia-app/src/coordinator/quit/saving.rs
+@@ -1,3 +1,4 @@
++use std::path::Path;
+ use std::time::Duration;
+ 
+ use ardia_fs::durable::Ended;
+@@ -16,40 +17,44 @@ pub(crate) fn finish_session(store: &BrowserStore) -> bool {
+     store.flush_before_quit(SAVE_LIMIT)
+ }
+ 
+-pub(super) fn finish(store: &BrowserStore) -> bool {
++pub(super) fn finish(store: &BrowserStore, folder: Option<&Path>) -> bool {
+     let session = finish_session(store);
+-    let state_files = ardia_fs::durable::flush(SAVE_LIMIT);
++    let state_files =
++        folder.is_none_or(|folder| ardia_fs::durable::flush_folder(folder, SAVE_LIMIT));
+     session && state_files
+ }
+ 
+-fn start(store: &BrowserStore) -> bool {
++fn start(store: &BrowserStore, folder: Option<&Path>) -> bool {
+     let session = store.flush_before_quit(Duration::ZERO);
+-    let state_files = ardia_fs::durable::flush(Duration::ZERO);
++    let state_files =
++        folder.is_none_or(|folder| ardia_fs::durable::flush_folder(folder, Duration::ZERO));
+     session && state_files
+ }
+ 
+-fn finish_or_warn(store: &BrowserStore) {
+-    if !finish(store) {
++fn finish_or_warn(store: &BrowserStore, folder: Option<&Path>) {
++    if !finish(store, folder) {
+         log::warn!("the session didn't finish saving before quitting");
+     }
+ }
+ 
+ pub(super) fn then_answer(app: &AppCoordinator, id: u64) {
+-    if start(&app.store) {
++    let folder = app.config.data_dir.clone();
++    if start(&app.store, folder.as_deref()) {
+         return app.answer_saved_quit(id);
+     }
+     let store = app.store.clone();
+     let me = app.weak();
++    let own_folder = folder.clone();
+     let waiting =
+         crate::counted::thread_under("ardia-quit-save", crate::counted::token(), move || {
+-            finish_or_warn(&store);
++            finish_or_warn(&store, own_folder.as_deref());
+             if let Some(app) = me.upgrade() {
+                 app.post(move |app| app.answer_saved_quit(id));
+             }
+         });
+     if let Err(problem) = waiting {
+         log::warn!("the quit waits for the session on the main thread: {problem}");
+-        finish_or_warn(&app.store);
++        finish_or_warn(&app.store, folder.as_deref());
+         app.answer_saved_quit(id);
+     }
+ }
+diff --git a/crates/ardia-app/src/coordinator/quit/saving/tests.rs b/crates/ardia-app/src/coordinator/quit/saving/tests.rs
+index ba80e7131fd..2d715ee2046 100644
+--- a/crates/ardia-app/src/coordinator/quit/saving/tests.rs
++++ b/crates/ardia-app/src/coordinator/quit/saving/tests.rs
+@@ -162,3 +162,125 @@ fn a_late_save_after_the_engine_committed_keeps_the_committed_quit() {
+     );
+     quit.resume.send(()).unwrap();
+ }
++
++fn system_quit_while_a_file_is_refused(
++    in_the_apps_folder: bool,
++) -> (Arc<AppCoordinator>, Arc<MockBrowserEngine>, impl FnOnce()) {
++    let own = tempfile::tempdir().unwrap();
++    let other = tempfile::tempdir().unwrap();
++    let owed = if in_the_apps_folder { &own } else { &other }
++        .path()
++        .join("owed.json");
++    let refused = ardia_fs::durable::refuse_writes_to(&owed);
++    ardia_fs::durable::save_later(
++        owed.clone(),
++        b"{}".to_vec(),
++        ardia_fs::durable::Options::PLAIN,
++    );
++    let mock = Arc::new(MockBrowserEngine::started());
++    let app = AppCoordinator::new(
++        Arc::new(crate::test_fixtures::fresh_store(
++            ardia_state::IdGen::with_launch("owed"),
++        )),
++        mock.clone(),
++        CoordinatorConfig {
++            data_dir: Some(own.path().to_owned()),
++            scratch: true,
++            ..CoordinatorConfig::default()
++        },
++    );
++    app.start();
++    app.pump();
++    mock.emit(terminate_requested(None));
++    app.pump();
++    let let_it_save = move || {
++        drop(refused);
++        assert!(ardia_fs::durable::flush_path(&owed, GIVE_UP));
++        drop((own, other));
++    };
++    (app, mock, let_it_save)
++}
++
++#[test]
++fn a_system_quit_never_waits_for_a_file_outside_its_own_folder() {
++    let _scope = crate::control_scope::ControlScope::isolated();
++    let (_app, mock, let_it_save) = system_quit_while_a_file_is_refused(false);
++    let answered = answers(&mock);
++    let_it_save();
++    assert_eq!(answered, 1, "another folder's file held the answer back");
++}
++
++#[test]
++fn a_system_quit_still_waits_for_a_file_in_its_own_folder() {
++    let _scope = crate::control_scope::ControlScope::isolated();
++    let (app, mock, let_it_save) = system_quit_while_a_file_is_refused(true);
++    let answered = answers_while_the_save_is_refused(&app, &mock);
++    let_it_save();
++    assert_eq!(
++        answered, 0,
++        "the quit was answered before its file was saved"
++    );
++    pump_until_answered(&app, &mock);
++}
++
++fn answers_while_the_save_is_refused(app: &AppCoordinator, mock: &MockBrowserEngine) -> usize {
++    for _ in 0..20 {
++        std::thread::sleep(Duration::from_millis(1));
++        app.pump();
++    }
++    answers(mock)
++}
++
++fn pump_until_answered(app: &AppCoordinator, mock: &MockBrowserEngine) {
++    let limit = Instant::now() + GIVE_UP;
++    while answers(mock) == 0 {
++        assert!(Instant::now() < limit, "the quit was never answered");
++        app.pump();
++        std::thread::yield_now();
++    }
++}
++
++#[test]
++fn an_approval_still_waiting_to_be_saved_is_on_disk_before_a_system_quit_is_answered() {
++    use ardia_state::automation_rules::{APPROVALS_DOC, Approvals, HOOKS_FILE};
++
++    let _scope = crate::control_scope::ControlScope::isolated();
++    let data = tempfile::tempdir().unwrap();
++    let config = data.path().join("config");
++    std::fs::create_dir_all(&config).unwrap();
++    std::fs::write(
++        config.join(HOOKS_FILE),
++        r#"{"hooks": [{"name": "Ask", "on": "tab.opening", "match": ["*://ask.test/*"], "run": ["/bin/cat"]}]}"#,
++    )
++    .unwrap();
++    let mock = Arc::new(MockBrowserEngine::started());
++    let app = AppCoordinator::new(
++        Arc::new(crate::test_fixtures::fresh_store(
++            ardia_state::IdGen::with_launch("approval"),
++        )),
++        mock.clone(),
++        CoordinatorConfig {
++            data_dir: Some(data.path().to_owned()),
++            scratch: true,
++            ..CoordinatorConfig::default()
++        },
++    );
++    app.start();
++    app.pump();
++    let key = app.automation_rules_view().pending[0].key.clone();
++    let approvals = data.path().join(APPROVALS_DOC);
++    let refused = ardia_fs::durable::refuse_writes_to(&approvals);
++    app.approve_rule(&key);
++    mock.emit(terminate_requested(None));
++    app.pump();
++    let answered = answers_while_the_save_is_refused(&app, &mock);
++    drop(refused);
++    assert!(ardia_fs::durable::flush_path(&approvals, GIVE_UP));
++    assert_eq!(
++        answered, 0,
++        "the quit was answered before the approval was saved"
++    );
++    pump_until_answered(&app, &mock);
++    let saved = serde_json::from_slice(&std::fs::read(&approvals).unwrap()).unwrap();
++    assert!(Approvals::from_value(&saved).is_approved(&key));
++}
+diff --git a/crates/ardia-app/src/reconcile.rs b/crates/ardia-app/src/reconcile.rs
+index 197bcf7b6b5..62075c2ecf0 100644
+--- a/crates/ardia-app/src/reconcile.rs
++++ b/crates/ardia-app/src/reconcile.rs
+@@ -748,7 +748,11 @@ impl AppCoordinator {
+             };
+             match engine.adopt_tab(engine_window, engine_tab) {
+                 Ok(Adoption::Adopted) => {
+-                    self.bridge.lock().set_tab_home(tab, target);
++                    {
++                        let mut bridge = self.bridge.lock();
++                        bridge.engine_active.retain(|_, shown| *shown != engine_tab);
++                        bridge.set_tab_home(tab, target);
++                    }
+                     self.forget_page_views(engine_tab);
+                 }
+                 Ok(Adoption::Busy) => self.retry_busy_adoption(),
+@@ -1363,13 +1367,8 @@ impl AppCoordinator {
+             }
+         }
+         for tab in before.iter().filter(|tab| !shown_now.contains(tab)) {
+-            let shown_elsewhere = self
+-                .bridge
+-                .lock()
+-                .shown
+-                .iter()
+-                .any(|(other, tabs)| *other != window.id && tabs.contains(tab));
+-            if shown_elsewhere {
++            let moved = state.tab(tab.as_str()).filter(|t| t.window_id != window.id);
++            if moved.is_some() && self.shown_or_mounted_everywhere(state).contains(tab) {
+                 continue;
+             }
+             self.note_tab_left_screen(tab);
+diff --git a/crates/ardia-app/tests/integration/main.rs b/crates/ardia-app/tests/integration/main.rs
+index d885208ddf7..cd1642442d7 100644
+--- a/crates/ardia-app/tests/integration/main.rs
++++ b/crates/ardia-app/tests/integration/main.rs
+@@ -34,6 +34,7 @@ mod reader;
+ mod recently_closed;
+ mod route_shortcut_parity;
+ mod selection_search;
++mod shared_tab_hand_over;
+ mod shutdown_exit;
+ mod state_invariants;
+ mod strip_follow;
+diff --git a/crates/ardia-app/tests/integration/shared_tab_hand_over.rs b/crates/ardia-app/tests/integration/shared_tab_hand_over.rs
+new file mode 100644
+index 00000000000..841d8da21fe
+--- /dev/null
++++ b/crates/ardia-app/tests/integration/shared_tab_hand_over.rs
+@@ -0,0 +1,259 @@
++use std::sync::Arc;
++use std::time::{Duration, Instant};
++
++use ardia_app::control_scope::{ControlScope, Entered};
++use ardia_app::{AppCoordinator, CoordinatorConfig};
++use ardia_engine::mock::MockCall;
++use ardia_engine::{BrowserEngine, EngineTabId, EngineWindowId, MockBrowserEngine, TabCommand};
++use ardia_state::actions::{Action, NewTab, Outcome};
++use ardia_state::model::TabPin;
++use ardia_state::settings::SettingsPatch;
++use ardia_state::windows::WindowKind;
++use ardia_state::{BrowserState, TabId, WindowId};
++
++use crate::common::fresh_store;
++
++const PAGE: &str = "https://mail.example.com/";
++const NEAR: &str = "https://near.example.com/";
++const OTHER: &str = "https://other.example.com/";
++
++#[derive(Clone, Copy, Debug, PartialEq)]
++enum Kind {
++    Loose,
++    PinnedTab,
++    TopApp,
++}
++
++const KINDS: [Kind; 3] = [Kind::Loose, Kind::PinnedTab, Kind::TopApp];
++
++struct Shared {
++    app: Arc<AppCoordinator>,
++    engine: Arc<MockBrowserEngine>,
++    windows: Vec<WindowId>,
++    began: Instant,
++    seconds: std::cell::Cell<u64>,
++    _scope: Entered,
++}
++
++impl Shared {
++    fn new(kind: Kind, windows: usize) -> Shared {
++        let scope = ControlScope::isolated();
++        let engine = Arc::new(MockBrowserEngine::started());
++        let shared: Arc<dyn BrowserEngine> = engine.clone();
++        let store = Arc::new(fresh_store("hand-over"));
++        let app = AppCoordinator::new(store, shared, CoordinatorConfig::default());
++        let began = Instant::now();
++        app.set_clock(move || began);
++        app.set_waker(|| {});
++        app.start();
++        let mut shared = Shared {
++            app,
++            engine,
++            windows: Vec::new(),
++            began,
++            seconds: std::cell::Cell::new(0),
++            _scope: scope,
++        };
++        shared.pump();
++        shared.windows = shared.state().window_order.to_vec();
++        while shared.windows.len() < windows {
++            let opened = shared.act(Action::OpenWindow {
++                kind: WindowKind::Main,
++                profile: None,
++                url: None,
++                frame: None,
++            });
++            shared.windows.push(opened.window.expect("a window"));
++        }
++        shared.act(Action::UpdateSettings {
++            patch: SettingsPatch::new()
++                .set("shareTabsAcrossWindows", kind == Kind::Loose)
++                .set("warnBeforeClosingLastTab", false),
++            from_sync: false,
++        });
++        for url in [NEAR, OTHER, PAGE] {
++            shared.act(Action::NewTab {
++                window: shared.windows[0].clone(),
++                tab: NewTab {
++                    url: Some(url.into()),
++                    ..NewTab::default()
++                },
++            });
++        }
++        let pin = match kind {
++            Kind::Loose => None,
++            Kind::PinnedTab => Some(TabPin::Row),
++            Kind::TopApp => Some(TabPin::TILE),
++        };
++        if pin.is_some() {
++            let tab = shared.listed(0, PAGE);
++            shared.act(Action::SetPin { tab, pin });
++        }
++        shared.click(0, PAGE);
++        shared
++    }
++
++    fn state(&self) -> Arc<BrowserState> {
++        self.app.store().snapshot()
++    }
++
++    fn pump(&self) {
++        for _ in 0..16 {
++            self.app.poll_parked();
++            if self.app.pump().rounds == 0 && self.app.poll_parked() == 0 {
++                break;
++            }
++        }
++    }
++
++    fn act(&self, action: Action) -> Outcome {
++        self.seconds.set(self.seconds.get() + 10);
++        let now = self.began + Duration::from_secs(self.seconds.get());
++        self.app.set_clock(move || now);
++        let outcome = self.app.dispatch_action(action).expect("action");
++        self.pump();
++        outcome
++    }
++
++    fn listed(&self, window: usize, url: &str) -> TabId {
++        let state = self.state();
++        let window = state.window(self.windows[window].as_str());
++        let mut tabs = window.expect("a window").tab_ids.iter();
++        tabs.find(|id| state.tab(id.as_str()).is_some_and(|t| t.url == url))
++            .unwrap_or_else(|| panic!("the window doesn't list {url}"))
++            .clone()
++    }
++
++    fn click(&self, window: usize, url: &str) {
++        let tab = self.listed(window, url);
++        self.act(Action::ActivateTab { tab });
++    }
++
++    fn shown(&self, window: usize) -> String {
++        let state = self.state();
++        let tab = state.active_tab(self.windows[window].as_str());
++        tab.expect("a shown tab").url.clone()
++    }
++
++    fn page(&self) -> EngineTabId {
++        let state = self.state();
++        let mut pages = state
++            .tabs
++            .values()
++            .filter(|t| t.url == PAGE)
++            .filter_map(|t| self.app.engine_tab(&t.id));
++        let page = pages.next().expect("a live page");
++        assert_eq!(pages.next(), None, "one page for every copy");
++        page
++    }
++
++    fn native(&self, window: usize) -> EngineWindowId {
++        let window = self.app.engine_window(&self.windows[window]);
++        window.expect("an engine window")
++    }
++
++    fn on_screen(&self, window: usize) -> Option<EngineTabId> {
++        self.engine.active_tab(self.native(window))
++    }
++}
++
++#[test]
++fn every_window_keeps_showing_the_tab_whose_page_another_window_took() {
++    for kind in KINDS {
++        for windows in [2, 3] {
++            let shared = Shared::new(kind, windows);
++            let live = shared.page();
++            let mut visited = vec![0];
++            for window in (0..windows).cycle().skip(1).take(windows * 2) {
++                shared.click(window, PAGE);
++                visited.push(window);
++                assert_eq!(
++                    shared.page(),
++                    live,
++                    "{kind:?}: the page moves, it isn't remade"
++                );
++                assert_eq!(
++                    shared.on_screen(window),
++                    Some(live),
++                    "{kind:?}, {visited:?}"
++                );
++                for seen in &visited {
++                    assert_eq!(shared.shown(*seen), PAGE, "{kind:?}, {visited:?}: {seen}");
++                }
++            }
++        }
++    }
++}
++
++#[test]
++fn a_page_that_comes_back_to_a_window_with_nothing_else_is_shown_again() {
++    for kind in KINDS {
++        let shared = Shared::new(kind, 2);
++        let state = shared.state();
++        let page = shared.listed(0, PAGE);
++        let first = state.window(shared.windows[0].as_str()).expect("a window");
++        let others = first.tab_ids.iter().filter(|id| **id != page).cloned();
++        shared.act(Action::CloseTabs {
++            tabs: others.collect(),
++            last_closes_window: false,
++        });
++        let live = shared.page();
++        assert_eq!(shared.on_screen(0), Some(live));
++        shared.click(1, PAGE);
++        assert_eq!(shared.on_screen(1), Some(live), "{kind:?}");
++        shared.click(0, PAGE);
++        assert_eq!(shared.shown(0), PAGE);
++        assert_eq!(shared.on_screen(0), Some(live), "{kind:?}: back on screen");
++    }
++}
++
++#[test]
++fn a_neighbour_the_person_or_an_extension_picks_is_followed() {
++    for kind in KINDS {
++        let shared = Shared::new(kind, 2);
++        for url in [NEAR, OTHER, PAGE] {
++            shared.click(0, url);
++        }
++        let near = shared.listed(0, NEAR);
++        let other = shared.app.engine_tab(&shared.listed(0, OTHER));
++        shared.click(1, PAGE);
++        shared.click(0, NEAR);
++        assert_eq!(shared.shown(0), NEAR, "{kind:?}: a click");
++        assert_eq!(
++            shared.on_screen(0),
++            shared.app.engine_tab(&near),
++            "{kind:?}"
++        );
++        let other = other.expect("a page");
++        let later = shared.began + Duration::from_secs(shared.seconds.get() + 10);
++        shared.app.set_clock(move || later);
++        let picked = shared.engine.activate_tab(shared.native(0), other);
++        picked.expect("the extension's pick");
++        shared.pump();
++        assert_eq!(shared.shown(0), OTHER, "{kind:?}: an extension's pick");
++        assert_eq!(shared.shown(1), PAGE);
++    }
++}
++
++#[test]
++fn a_page_moving_to_any_window_never_leaves_the_screen() {
++    for kind in KINDS {
++        let shared = Shared::new(kind, 3);
++        for window in [1, 2, 0, 2, 1, 0] {
++            let live = shared.page();
++            shared.engine.take_calls();
++            shared.click(window, PAGE);
++            assert_eq!(shared.on_screen(window), Some(live), "{kind:?}");
++            let calls = shared.engine.take_calls();
++            let left = MockCall::Tab(live, TabCommand::ExitExclusiveAccess);
++            assert!(!calls.contains(&left), "{kind:?}: left full screen");
++            assert!(!calls.contains(&MockCall::EnterPip(live)), "{kind:?}");
++        }
++        shared.click(0, NEAR);
++        let left = MockCall::Tab(shared.page(), TabCommand::ExitExclusiveAccess);
++        assert!(
++            shared.engine.take_calls().contains(&left),
++            "{kind:?}: a page that is really hidden still leaves full screen"
++        );
++    }
++}
+diff --git a/crates/ardia-engine/src/mock.rs b/crates/ardia-engine/src/mock.rs
+index 8710b909ef8..ca72844f7ab 100644
+--- a/crates/ardia-engine/src/mock.rs
++++ b/crates/ardia-engine/src/mock.rs
+@@ -1830,10 +1830,14 @@ impl BrowserEngine for MockBrowserEngine {
+                 {
+                     old.tabs.retain(|t| *t != tab);
+                     old.pinned.remove(&tab);
++                    events.push(EngineEvent::TabRemoved { window: from, tab });
+                     if old.active == Some(tab) {
+                         old.active = old.tabs.last().copied();
++                        events.extend(
++                            old.active
++                                .map(|tab| EngineEvent::TabActivated { window: from, tab }),
++                        );
+                     }
+-                    events.push(EngineEvent::TabRemoved { window: from, tab });
+                 }
+                 state.tab(tab)?.window = Some(window);
+                 state.tab(tab)?.info.browser_id = window.get() as i32;
+@@ -2795,6 +2799,24 @@ mod tests {
+         assert_eq!(engine.quit(), Err(EngineError::NotStarted));
+     }
+ 
++    #[test]
++    fn a_window_reports_the_neighbour_it_shows_when_its_page_moves_away() {
++        let (engine, first, _) = engine_with_window();
++        let second = engine
++            .create_window(Rect::new(0.0, 0.0, 800.0, 600.0))
++            .unwrap();
++        let near = background_tab(&engine, first);
++        let page = background_tab(&engine, first);
++        engine.activate_tab(first, page).unwrap();
++        let events = engine.subscribe();
++        engine.adopt_tab(second, page).unwrap();
++        let reported = EngineEvent::TabActivated {
++            window: first,
++            tab: near,
++        };
++        assert!(events.drain().contains(&reported));
++    }
++
+     #[test]
+     fn opening_a_tab_reports_a_full_load() {
+         let (engine, window, profile) = engine_with_window();
+diff --git a/crates/ardia-fs/src/durable.rs b/crates/ardia-fs/src/durable.rs
+index df05459d657..a270b37207a 100644
+--- a/crates/ardia-fs/src/durable.rs
++++ b/crates/ardia-fs/src/durable.rs
+@@ -21,7 +21,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
+ 
+ pub use plan::{Source, Step};
+ pub use writer::{
+-    Ended, end_folder_by, flush, flush_path, is_pending, restore_later, save_later, try_now,
++    Ended, end_folder_by, flush, flush_folder, flush_path, is_pending, restore_later, save_later,
++    try_now,
+ };
+ 
+ pub type Validate = fn(&[u8]) -> bool;
+diff --git a/crates/ardia-fs/src/durable/writer.rs b/crates/ardia-fs/src/durable/writer.rs
+index 33df3d560c2..54584a8e930 100644
+--- a/crates/ardia-fs/src/durable/writer.rs
++++ b/crates/ardia-fs/src/durable/writer.rs
+@@ -285,6 +285,14 @@ impl Writer {
+         self.flush_owed(Instant::now() + timeout, &|owed| owed == path, None)
+     }
+ 
++    pub(crate) fn flush_folder(&self, folder: &Path, timeout: Duration) -> bool {
++        self.flush_owed(
++            Instant::now() + timeout,
++            &|owed| owed.starts_with(folder),
++            None,
++        )
++    }
++
+     pub(crate) fn try_now(&self) {
+         for entry in lock(&self.inner).entries.values_mut() {
+             entry.retry_at = None;
+@@ -423,6 +431,10 @@ pub fn flush(timeout: Duration) -> bool {
+     global().flush(timeout)
+ }
+ 
++pub fn flush_folder(folder: &Path, timeout: Duration) -> bool {
++    global().flush_folder(folder, timeout)
++}
++
+ pub fn flush_path(path: &Path, timeout: Duration) -> bool {
+     global().flush_path(path, timeout)
+ }
+diff --git a/crates/ardia-state/src/actions/closing.rs b/crates/ardia-state/src/actions/closing.rs
+index e361b4d8903..e8fe49b8235 100644
+--- a/crates/ardia-state/src/actions/closing.rs
++++ b/crates/ardia-state/src/actions/closing.rs
+@@ -1,6 +1,7 @@
+ use ardia_browsing_core::tab_lifecycle::{CloseSide, LifecyclePolicy, after_close};
+ 
+ use super::*;
++mod shared_pages;
+ mod synced;
+ 
+ #[cfg(test)]
+@@ -320,7 +321,7 @@ impl Tx<'_> {
+             id: self.ids.entry("ct"),
+             tab: tab.snapshot(),
+             tab_id: Some(tab.id.clone()),
+-            restore_from: tab.page.pending_restore().map(str::to_owned),
++            restore_from: self.saved_history_of(tab),
+             close_batch: batch.map(str::to_owned),
+             window_id: tab.window_id.clone(),
+             index,
+@@ -652,7 +653,7 @@ impl Tx<'_> {
+                 && (self.s.tabs.get(&active).is_some_and(|t| t.page.is_asleep())
+                     || Some(&active) != w.active_tab())
+             {
+-                self.activate(&active);
++                self.show_after_close(&w.id, &active);
+             }
+         }
+         if record && !closed.is_empty() {
+@@ -1234,7 +1235,7 @@ impl Tx<'_> {
+                 },
+             };
+             if shown {
+-                self.activate(&replacement);
++                self.show_after_close(&window, &replacement);
+             } else if let Some(win) = self.window_mut(&window) {
+                 win.active_tab_ids.insert(profile, replacement);
+             }
+diff --git a/crates/ardia-state/src/actions/closing/shared_pages.rs b/crates/ardia-state/src/actions/closing/shared_pages.rs
+new file mode 100644
+index 00000000000..164fd7c9368
+--- /dev/null
++++ b/crates/ardia-state/src/actions/closing/shared_pages.rs
+@@ -0,0 +1,29 @@
++use super::*;
++use crate::pin_share::{holder_of, holder_of_page};
++
++impl Tx<'_> {
++    pub(super) fn show_after_close(&mut self, window: &WindowId, next: &TabId) {
++        let behind = self.s.focus_order.first() != Some(window);
++        let seen_elsewhere = holder_of(self.s, next).is_some_and(|page| {
++            let holder = self.s.windows.get(&page.window_id);
++            holder.is_some_and(|w| crate::tab_use::shown_in(self.s, w).contains(&page.id))
++        });
++        if behind && seen_elsewhere {
++            self.activate_in_place(next);
++        } else {
++            self.activate(next);
++        }
++    }
++
++    pub(in crate::actions) fn page_owner<'a>(&'a self, tab: &'a Tab) -> &'a Tab {
++        let holder = holder_of_page(Some(tab)).and_then(|id| self.s.tabs.get(id));
++        holder.map_or(tab, |holder| holder)
++    }
++
++    pub(super) fn saved_history_of(&self, tab: &Tab) -> Option<String> {
++        let page = self.page_owner(tab);
++        let shared = (page.id != tab.id).then(|| page.id.to_string());
++        let restoring = page.page.pending_restore().map(str::to_owned);
++        restoring.or(shared)
++    }
++}
+diff --git a/crates/ardia-state/src/actions/group_ops.rs b/crates/ardia-state/src/actions/group_ops.rs
+index 7ff0f985cf1..3b84380af96 100644
+--- a/crates/ardia-state/src/actions/group_ops.rs
++++ b/crates/ardia-state/src/actions/group_ops.rs
+@@ -453,7 +453,7 @@ impl Tx<'_> {
+                 .tab_ids
+                 .iter()
+                 .filter_map(|t| self.s.tabs.get(t))
+-                .map(|t| t.history_key().to_string())
++                .map(|t| self.page_owner(t).history_key().to_string())
+                 .collect();
+             let entry = ClosedGroup {
+                 kind: crate::closed::ClosedKind::Group,
+diff --git a/crates/ardia-state/tests/integration/main.rs b/crates/ardia-state/tests/integration/main.rs
+index ec9fe71f2b7..fa44e9c3abe 100644
+--- a/crates/ardia-state/tests/integration/main.rs
++++ b/crates/ardia-state/tests/integration/main.rs
+@@ -59,6 +59,7 @@ mod setting_choice_counts;
+ mod settings_choices;
+ mod shared_folders_interop;
+ mod shared_split_copies;
++mod shared_tab_close;
+ mod shared_tab_moves;
+ mod shared_tabs;
+ mod shared_ungroup;
+diff --git a/crates/ardia-state/tests/integration/shared_tab_close.rs b/crates/ardia-state/tests/integration/shared_tab_close.rs
+new file mode 100644
+index 00000000000..eabaa7cedcf
+--- /dev/null
++++ b/crates/ardia-state/tests/integration/shared_tab_close.rs
+@@ -0,0 +1,196 @@
++use crate::common::{World, check_invariants};
++use ardia_state::actions::Action;
++use ardia_state::model::TabPin;
++use ardia_state::{TabId, WindowId};
++
++const A: &str = "https://a.test/";
++const B: &str = "https://b.test/";
++const C: &str = "https://c.test/";
++const AFTER_CLOSING: [&str; 3] = ["previouslyActive", "tabAbove", "tabBelow"];
++
++fn sharing(windows: usize) -> (World, Vec<WindowId>) {
++    let mut w = World::new();
++    let ids: Vec<WindowId> = (0..windows).map(|_| w.open()).collect();
++    w.set_setting("shareTabsAcrossWindows", true);
++    for url in [A, B, C] {
++        w.open_tab(&ids[0], url);
++    }
++    (w, ids)
++}
++
++fn at(w: &World, window: &WindowId, url: &str) -> TabId {
++    let mut order = w.state.windows[window].tab_ids.iter();
++    order
++        .find(|id| w.state.tabs[*id].url == url)
++        .unwrap_or_else(|| panic!("{window} doesn't list {url}"))
++        .clone()
++}
++
++fn show(w: &mut World, window: &WindowId, url: &str) {
++    let tab = at(w, window, url);
++    w.act(Action::ActivateTab { tab });
++}
++
++fn focus(w: &mut World, window: &WindowId) {
++    let window = window.clone();
++    w.act(Action::FocusWindow { window });
++}
++
++fn shows_its_page(w: &World, window: &WindowId) -> bool {
++    w.state.tabs[&w.active(window)].page.has_page()
++}
++
++fn pages_of(w: &World, url: &str) -> usize {
++    let tabs = w.state.tabs.values();
++    tabs.filter(|t| t.url == url && t.page.has_page()).count()
++}
++
++#[test]
++fn the_window_in_front_keeps_the_next_page_when_every_window_showed_the_closed_tab() {
++    for windows in [2, 3] {
++        for pin in [None, Some(TabPin::Row), Some(TabPin::TILE)] {
++            for setting in AFTER_CLOSING {
++                let (mut w, ids) = sharing(windows);
++                w.set_setting("afterClosingTab", setting);
++                if pin.is_some() {
++                    let tab = at(&w, &ids[0], B);
++                    w.set_pin(&tab, pin.clone());
++                }
++                for window in ids.iter().chain([&ids[0]]) {
++                    show(&mut w, window, A);
++                    show(&mut w, window, B);
++                }
++                focus(&mut w, &ids[0]);
++                for window in &ids {
++                    assert_eq!(w.active_url(window), B);
++                }
++                let closing = at(&w, &ids[0], B);
++                w.close(&[&closing]);
++                let next = w.active_url(&ids[0]);
++                let why = format!("{windows} windows, {pin:?}, {setting}, then {next}");
++                assert_ne!(next, B, "{why}");
++                assert!(shows_its_page(&w, &ids[0]), "{why}: only a still picture");
++                assert_eq!(pages_of(&w, &next), 1, "{why}");
++                assert_eq!(pages_of(&w, B), 0, "{why}");
++                check_invariants(&w.state);
++            }
++        }
++    }
++}
++
++#[test]
++fn a_window_behind_still_takes_a_page_nobody_is_looking_at() {
++    let (mut w, ids) = sharing(2);
++    w.set_setting("afterClosingTab", "tabAbove");
++    show(&mut w, &ids[1], A);
++    show(&mut w, &ids[1], B);
++    show(&mut w, &ids[0], A);
++    show(&mut w, &ids[0], C);
++    focus(&mut w, &ids[0]);
++    let closing = at(&w, &ids[1], B);
++    w.close(&[&closing]);
++    assert_eq!(w.active_url(&ids[1]), A);
++    assert!(shows_its_page(&w, &ids[1]));
++    assert!(shows_its_page(&w, &ids[0]));
++}
++
++#[test]
++fn the_window_in_front_still_takes_a_page_that_is_shown_behind() {
++    let (mut w, ids) = sharing(2);
++    w.set_setting("afterClosingTab", "tabAbove");
++    show(&mut w, &ids[0], A);
++    show(&mut w, &ids[0], B);
++    show(&mut w, &ids[1], A);
++    focus(&mut w, &ids[0]);
++    let closing = at(&w, &ids[0], B);
++    w.close(&[&closing]);
++    assert_eq!(w.active_url(&ids[0]), A);
++    assert!(shows_its_page(&w, &ids[0]));
++    assert_eq!(w.active_url(&ids[1]), A, "the window behind keeps its copy");
++}
++
++#[test]
++fn closing_a_pin_tied_to_an_idle_page_closes_that_page_and_takes_no_page_in_use() {
++    for pin in [TabPin::Row, TabPin::TILE] {
++        for setting in AFTER_CLOSING {
++            let (mut w, ids) = sharing(2);
++            w.set_setting("afterClosingTab", setting);
++            let tab = at(&w, &ids[0], B);
++            w.set_pin(&tab, Some(pin.clone()));
++            for (window, url) in [(1, C), (1, A), (1, B), (0, B), (0, A)] {
++                show(&mut w, &ids[window], url);
++            }
++            focus(&mut w, &ids[0]);
++            let copy = at(&w, &ids[1], B);
++            assert_eq!(w.active(&ids[1]), copy);
++            let page =
++                ardia_state::pin_share::holder_of_page(w.state.tabs.get(&copy).map(|t| &**t));
++            assert_eq!(page, Some(&at(&w, &ids[0], B)), "tied to the idle page");
++            w.close(&[&copy]);
++            let why = format!("{pin:?}, {setting}, then {}", w.active_url(&ids[1]));
++            assert_eq!(pages_of(&w, B), 0, "{why}: the page closes");
++            assert_eq!(w.active_url(&ids[0]), A, "{why}");
++            assert!(shows_its_page(&w, &ids[0]), "{why}: its page was taken");
++            check_invariants(&w.state);
++        }
++    }
++}
++
++fn saved_keys(w: &World) -> Vec<String> {
++    let tabs = w.state.closed.tabs.iter();
++    let of_tabs = tabs.map(|c| match (&c.restore_from, &c.tab_id) {
++        (Some(key), _) => key.clone(),
++        (None, id) => id.as_ref().expect("a tab id").to_string(),
++    });
++    let groups = w.state.closed.groups.iter();
++    let of_groups = groups.flat_map(|c| c.tab_ids.clone().expect("history keys"));
++    let mut keys: Vec<String> = of_tabs.chain(of_groups).collect();
++    keys.sort();
++    keys
++}
++
++fn reopened_keys(w: &mut World, urls: &[&str]) -> Vec<String> {
++    w.act(Action::ReopenClosed { window: None });
++    let tabs = w.state.tabs.values().filter(|t| urls.contains(&&*t.url));
++    let mut keys: Vec<String> = tabs
++        .filter(|t| t.page.has_page() || t.page.wake.is_some())
++        .filter_map(|t| t.page.pending_restore().map(str::to_owned))
++        .collect();
++    keys.sort();
++    keys.dedup();
++    keys
++}
++
++#[test]
++fn a_tab_closed_from_any_window_keeps_the_history_of_its_page() {
++    for closed_in in [0, 1] {
++        let (mut w, ids) = sharing(2);
++        let page = at(&w, &ids[0], B);
++        assert!(w.state.tabs[&page].page.has_page());
++        let closing = at(&w, &ids[closed_in], B);
++        w.close(&[&closing]);
++        let key = [page.to_string()];
++        assert_eq!(saved_keys(&w), key, "closed in window {closed_in}");
++        assert_eq!(reopened_keys(&mut w, &[B]), key, "window {closed_in}");
++    }
++}
++
++#[test]
++fn a_folder_closed_from_any_window_keeps_the_history_of_its_pages() {
++    for closed_in in [0, 1] {
++        let (mut w, ids) = sharing(2);
++        let tabs = vec![at(&w, &ids[0], B), at(&w, &ids[0], C)];
++        let mut keys: Vec<String> = tabs.iter().map(ToString::to_string).collect();
++        keys.sort();
++        w.act(Action::CreateGroup {
++            tabs,
++            name: "Folder".into(),
++        });
++        let mut groups = w.state.groups.values();
++        let group = groups.find(|g| g.window_id == ids[closed_in]);
++        let group = group.expect("a folder").id.clone();
++        w.act(Action::CloseGroup { group });
++        assert_eq!(saved_keys(&w), keys, "closed in window {closed_in}");
++        assert_eq!(reopened_keys(&mut w, &[B, C]), keys, "window {closed_in}");
++    }
++}
+diff --git a/tools/lint-rules/reach-allow.txt b/tools/lint-rules/reach-allow.txt
+index 3f36f2d18de..4b071cc6038 100644
+--- a/tools/lint-rules/reach-allow.txt
++++ b/tools/lint-rules/reach-allow.txt
+@@ -57,9 +57,9 @@ crates/ardia-app/src/control_peer/macos/own_code.rs::signed_for_distribution fro
+ crates/ardia-app/src/control_peer/macos/own_code.rs::signed_for_distribution from crates/ardia-app/src/menu_test.rs::test_file SecCodeCopySelf the scripted answer file exists only in scratch test instances that set the test key
+ crates/ardia-app/src/control_peer/macos/own_code.rs::signed_for_distribution from crates/ardia-app/src/webkit/context_menu.rs::test_file_for SecCodeCopySelf only scratch test instances ask, and the answer is cached
+ crates/ardia-app/src/coordinator/launch.rs::start_plugins from main join launch waits for the plugin loader thread, with no limit (#13501)
+-crates/ardia-app/src/coordinator/quit/saving.rs::finish from crates/ardia-app/src/coordinator/quit.rs::flush flush at quit in the app that runs without an engine host, waits for the session and the state files, 2 s each (#13501)
+-crates/ardia-app/src/coordinator/quit/saving.rs::finish from finish_or_warn flush at quit, on the main thread only when the thread that should wait could not be started, 2 s each
+-crates/ardia-app/src/coordinator/quit/saving.rs::start from then_answer flush at quit, asks for the save with a limit of zero, so it never waits
++crates/ardia-app/src/coordinator/quit/saving.rs::finish from crates/ardia-app/src/coordinator/quit.rs::flush flush_folder at quit in the app that runs without an engine host, waits for the session and the state files, 2 s each (#13501)
++crates/ardia-app/src/coordinator/quit/saving.rs::finish from finish_or_warn flush_folder at quit, on the main thread only when the thread that should wait could not be started, 2 s each
++crates/ardia-app/src/coordinator/quit/saving.rs::start from then_answer flush_folder at quit, asks for the save with a limit of zero, so it never waits
+ crates/ardia-app/src/dev_hot_tokens/macos.rs::open_for_events from start open the watched theme file, only in development builds
+ crates/ardia-app/src/download_watch.rs::keep_downloads_in from list_engine_downloads create_dir_all only scratch profiles get their own downloads folder
+ crates/ardia-app/src/extension_package.rs::open from listed_messages canonicalize+is_dir every translated extension's manifest and messages, on each refresh of the extension settings (#13501)
+diff --git a/tools/lint-rules/rules/quit-save-wait.yml b/tools/lint-rules/rules/quit-save-wait.yml
+index 819d8db7982..286f1f8555c 100644
+--- a/tools/lint-rules/rules/quit-save-wait.yml
++++ b/tools/lint-rules/rules/quit-save-wait.yml
+@@ -15,6 +15,8 @@ rule:
+         - pattern: $S.flush_before_quit($$$)
+         - pattern: ardia_fs::durable::flush($$$)
+         - pattern: durable::flush($$$)
++        - pattern: ardia_fs::durable::flush_folder($$$)
++        - pattern: durable::flush_folder($$$)
+         - pattern: ardia_fs::durable::end_folder_by($$$)
+     - not:
+         matches: in-test-code
+diff --git a/tools/lint-rules/tests/quit-save-wait-test.yml b/tools/lint-rules/tests/quit-save-wait-test.yml
+index 374d819356b..293f5191f8d 100644
+--- a/tools/lint-rules/tests/quit-save-wait-test.yml
++++ b/tools/lint-rules/tests/quit-save-wait-test.yml
+@@ -5,4 +5,5 @@ valid:
+ invalid:
+   - "fn tap(store: &BrowserStore) { store.flush_before_quit(SAVE_LIMIT); }"
+   - "fn quit() { ardia_fs::durable::flush(SAVE_LIMIT); }"
++  - "fn quit() { ardia_fs::durable::flush_folder(folder, SAVE_LIMIT); }"
+   - "fn quit() { ardia_fs::durable::end_folder_by(folder, deadline); }"
