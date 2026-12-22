@@ -564,6 +564,12 @@ impl AppCoordinator {
     pub fn flush(&self) -> bool {
         self.store.is_shut_down() || saving::finish(&self.store)
     }
+
+    pub fn save_before_the_session_ends(&self) {
+        if !self.flush() {
+            log::warn!("not everything was saved before the system session ends");
+        }
+    }
 }
 
 #[cfg(any(windows, test))]

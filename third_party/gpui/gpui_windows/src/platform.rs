@@ -160,6 +160,7 @@ pub(crate) struct WindowsPlatformState {
 struct PlatformCallbacks {
     open_urls: Cell<Option<Box<dyn FnMut(Vec<String>)>>>,
     quit: Cell<Option<Box<dyn FnMut() -> bool>>>,
+    session_end_query: Cell<Option<Box<dyn FnMut()>>>,
     reopen: Cell<Option<Box<dyn FnMut()>>>,
     app_menu_action: Cell<Option<Box<dyn FnMut(&dyn Action)>>>,
     will_open_app_menu: Cell<Option<Box<dyn FnMut()>>>,
@@ -968,6 +969,14 @@ impl Platform for WindowsPlatform {
         self.inner.state.callbacks.quit.set(Some(callback));
     }
 
+    fn on_session_end_query(&self, callback: Box<dyn FnMut()>) {
+        self.inner
+            .state
+            .callbacks
+            .session_end_query
+            .set(Some(callback));
+    }
+
     fn on_reopen(&self, callback: Box<dyn FnMut()>) {
         self.inner.state.callbacks.reopen.set(Some(callback));
     }
@@ -1473,7 +1482,7 @@ impl WindowsPlatformInner {
             WM_TIMER => crate::fast::app_borrow::handle_timer(self, wparam),
             WM_POWERBROADCAST => self.handle_power_broadcast(wparam, lparam),
             WM_DISPLAYCHANGE => self.handle_display_change(handle),
-            WM_QUERYENDSESSION => Some(1),
+            WM_QUERYENDSESSION => self.handle_session_end_query(),
             WM_ENDSESSION if wparam.0 != 0 => self.handle_end_session(),
             _ => None,
         };
@@ -1526,6 +1535,14 @@ impl WindowsPlatformInner {
             |callback| callback(),
         );
         Some(0)
+    }
+
+    fn handle_session_end_query(&self) -> Option<isize> {
+        self.with_callback(
+            |callbacks| &callbacks.session_end_query,
+            |callback| callback(),
+        );
+        Some(1)
     }
 
     fn handle_end_session(&self) -> Option<isize> {
@@ -2364,6 +2381,35 @@ mod tests {
         unsafe { DestroyWindow(hwnd).unwrap() };
         super::post_presentability_change(hwnd, 0).unwrap();
         super::invalidate_frame(hwnd).unwrap();
+    }
+
+    #[test]
+    fn the_app_hears_that_the_session_may_end_before_windows_gets_its_yes() {
+        use gpui::Platform as _;
+        use std::{cell::Cell, rc::Rc};
+        use windows::Win32::{
+            Foundation::{LPARAM, WPARAM},
+            UI::WindowsAndMessaging::{SendMessageW, WM_QUERYENDSESSION},
+        };
+
+        let platform = super::WindowsPlatform::new(true).unwrap();
+        let ask = || unsafe {
+            SendMessageW(
+                platform.handle,
+                WM_QUERYENDSESSION,
+                Some(WPARAM(0)),
+                Some(LPARAM(0)),
+            )
+            .0
+        };
+        assert_eq!(ask(), 1);
+        let heard = Rc::new(Cell::new(0));
+        platform.on_session_end_query(Box::new({
+            let heard = heard.clone();
+            move || heard.set(heard.get() + 1)
+        }));
+        assert_eq!((ask(), heard.get()), (1, 1));
+        assert_eq!((ask(), heard.get()), (1, 2));
     }
 
     #[test]

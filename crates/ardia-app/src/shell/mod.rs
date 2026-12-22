@@ -504,6 +504,10 @@ pub fn install(
         })
         .detach();
     }
+    {
+        let coordinator = coordinator.clone();
+        cx.on_session_end_query(move || coordinator.save_before_the_session_ends());
+    }
     watch_closed_windows(coordinator.clone(), cx);
     if crate::hidden_frames::nudges_hidden_windows(coordinator.config().background) {
         crate::hidden_frames::keep_drawing(cx);
