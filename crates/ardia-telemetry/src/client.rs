@@ -933,16 +933,26 @@ impl Client {
     }
 
     fn add_timer(&self, first: Duration, every: Option<Duration>, hook: TimerHook) {
-        self.added.lock().timers.push(Timer {
+        let mut added = self.added.lock();
+        if added.closed {
+            return;
+        }
+        added.timers.push(Timer {
             due: Instant::now() + first,
             every,
             hook,
         });
+        drop(added);
         self.wake();
     }
 
     fn schedule(&self, delay: Duration) {
-        self.added.lock().schedules.push(delay);
+        let mut added = self.added.lock();
+        if added.closed {
+            return;
+        }
+        added.schedules.push(delay);
+        drop(added);
         self.wake();
     }
 
@@ -1251,6 +1261,7 @@ impl Client {
     }
 
     fn shutdown_by(&self, deadline: Instant) -> bool {
+        self.added.lock().closed = true;
         self.ask_by(Msg::Shutdown, deadline).unwrap_or(false)
     }
 
@@ -1324,6 +1335,7 @@ struct Timer {
 
 #[derive(Default)]
 struct Added {
+    closed: bool,
     timers: Vec<Timer>,
     schedules: Vec<Duration>,
 }
@@ -1344,6 +1356,8 @@ struct Worker {
     persist_due: Option<Instant>,
     local: LocalStore,
     timers: Vec<Timer>,
+    #[cfg(test)]
+    before_wait: Option<SyncSender<()>>,
 }
 
 impl Worker {
@@ -1368,6 +1382,8 @@ impl Worker {
             persist_due: None,
             local,
             timers: Vec::new(),
+            #[cfg(test)]
+            before_wait: None,
         }
     }
 
@@ -1454,6 +1470,11 @@ impl Worker {
             .into_iter()
             .flatten()
             .min();
+            #[cfg(test)]
+            if let Some(before_wait) = self.before_wait.take() {
+                assert!(next.is_none());
+                let _ = before_wait.send(());
+            }
             let message = match next {
                 Some(due) => {
                     let wait = due.saturating_duration_since(Instant::now());
@@ -1478,9 +1499,16 @@ impl Worker {
     }
 
     fn take_added(&mut self) {
-        let added = std::mem::take(&mut *self.client.added.lock());
-        self.timers.extend(added.timers);
-        for delay in added.schedules {
+        let (timers, schedules) = {
+            let mut added = self.client.added.lock();
+            (
+                std::mem::take(&mut added.timers),
+                std::mem::take(&mut added.schedules),
+            )
+        };
+        self.sync_period();
+        self.timers.extend(timers);
+        for delay in schedules {
             self.schedule_flush(delay);
         }
     }
@@ -1621,6 +1649,7 @@ impl Worker {
                 let _ = ack.send(());
             }
             Msg::Shutdown(ack) => {
+                self.client.added.lock().closed = true;
                 self.notify_flush_waiters();
                 let persisted = self.persist();
                 let saved = self.client.write_saved();
@@ -2458,19 +2487,50 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn the_first_upload_keeps_its_delay_when_sharing_just_turned_on() {
+        let _serial = consent::TEST_PERIOD.lock();
+        let mut h = harness(false);
+        h.client.set_sharing(true, SharingSource::Settings, None);
+        let delay = Duration::from_secs(2);
+        h.client.schedule(delay);
+        let earliest = Instant::now() + delay;
+        h.worker.take_added();
+        let due = h.worker.flush_due.expect("first upload scheduled");
+        assert!((earliest..=Instant::now() + delay).contains(&due));
+    }
+
+    #[test]
+    fn a_pending_stop_rejects_new_timers_and_upload_schedules() {
+        let _serial = consent::TEST_PERIOD.lock();
+        let mut h = harness(true);
+        assert!(!h.client.shutdown_by(Instant::now()));
+        h.worker.take_added();
+        h.client
+            .every(Duration::ZERO, None, || panic!("timer ran after stop"));
+        h.client.schedule(Duration::from_secs(2));
+        h.worker.take_added();
+        assert!(h.worker.handle(h._messages.try_recv().unwrap()));
+        h.worker.run_due();
+        assert!(h.worker.flush_due.is_none());
+        assert!(!h.worker.handle(h._messages.try_recv().unwrap()));
+        assert!(h._messages.try_recv().is_err());
+    }
+
+    #[test]
     fn a_timer_added_while_the_worker_sleeps_still_runs() {
         let _serial = consent::TEST_PERIOD.lock();
         let Harness {
             _dir,
             client,
-            worker,
+            mut worker,
             _messages: messages,
             ..
         } = harness(false);
+        messages.try_iter().for_each(drop);
+        let (before_wait, ready) = mpsc::sync_channel(1);
+        worker.before_wait = Some(before_wait);
         let running = std::thread::spawn(move || worker.run(messages));
-        let asked = client.ask_by(Msg::State, Instant::now() + Duration::from_secs(60));
-        assert!(asked.is_some());
-        std::thread::sleep(Duration::from_millis(50));
+        ready.recv_timeout(Duration::from_secs(60)).unwrap();
         let (ran, waiting) = mpsc::channel();
         client.every(Duration::ZERO, None, move || {
             let _ = ran.send(());
