@@ -1,0 +1,206 @@
+diff --git a/crates/ardia-ui/src/content/held_viewport.rs b/crates/ardia-ui/src/content/held_viewport.rs
+index f7cca1f5789..00e5772cdb8 100644
+--- a/crates/ardia-ui/src/content/held_viewport.rs
++++ b/crates/ardia-ui/src/content/held_viewport.rs
+@@ -374,6 +374,22 @@ impl BrowserWindowView {
+             None => (active, self.prompt_page(c, page, active)),
+         })
+     }
++    pub(crate) fn zoom_page(&self, c: &Chrome, page: Rect, tab: &TabId, room: (f32, f32)) -> Rect {
++        let full = self.state.fullscreen_tab(self.window_id.as_str()).is_some();
++        let split = !full && self.state.split_of(tab.as_str()).is_some();
++        let Some(tab) = self.state.tab(tab.as_str()).filter(|_| split) else {
++            return page;
++        };
++        let pane = self.prompt_page(c, page, tab);
++        let w = pane.w.max(room.0.min(page.w));
++        let h = pane.h.max(room.1.min(page.h));
++        Rect::new(
++            pane.x.min(page.right() - w),
++            pane.y.min(page.bottom() - h),
++            w,
++            h,
++        )
++    }
+     pub(crate) fn prompt_page(&self, c: &Chrome, page: Rect, tab: &Tab) -> Rect {
+         let pane = self.active_pane(page, &tab.id);
+         let local = Rect::new(pane.x - page.x, pane.y - page.y, pane.w, pane.h);
+diff --git a/crates/ardia-ui/src/content/toolbar.rs b/crates/ardia-ui/src/content/toolbar.rs
+index ce81fd05d24..2b6733cc127 100644
+--- a/crates/ardia-ui/src/content/toolbar.rs
++++ b/crates/ardia-ui/src/content/toolbar.rs
+@@ -732,7 +732,10 @@ fn address(
+         translate_offered: translate.available && translate.source.is_some(),
+         translated: translate.available && translate.translated,
+         zoomed: (tab.zoom - c.state.settings.page_zoom()).abs() > 0.001,
+-        zoom_open: pane_popover_is(Popover::Zoom),
++        zoom_open: match &c.ui.zoom_pane {
++            Some(zoomed) => *zoomed == tab.id && popover_is(c, &Popover::Zoom),
++            None => pane_popover_is(Popover::Zoom),
++        },
+         popups: crate::site::render::site_page_of(c, tab).popups.len(),
+         installed_app: installed_app.clone().map(SharedString::from),
+         insecure: insecure(tab),
+diff --git a/crates/ardia-ui/src/site/mod.rs b/crates/ardia-ui/src/site/mod.rs
+index a3a19396485..81059ccc4e1 100644
+--- a/crates/ardia-ui/src/site/mod.rs
++++ b/crates/ardia-ui/src/site/mod.rs
+@@ -102,6 +102,10 @@ impl SiteUi {
+         }
+     }
+ 
++    pub(crate) fn zoom_target(&self) -> Option<&TabId> {
++        self.zoom_target.as_ref()
++    }
++
+     pub(crate) fn zoom_bubble(&self) -> bool {
+         self.zoom_bubble.is_some()
+     }
+diff --git a/crates/ardia-ui/src/site/render.rs b/crates/ardia-ui/src/site/render.rs
+index be71db63fbc..f40e041b96c 100644
+--- a/crates/ardia-ui/src/site/render.rs
++++ b/crates/ardia-ui/src/site/render.rs
+@@ -241,6 +241,12 @@ pub fn native_site_wanted(
+     crate::native_popover::site_wanted(c, &spec, native_site_anchor(c, page, sidebar_toggle))
+ }
+ 
++pub fn zoom_room() -> (f32, f32) {
++    let margin = ardia_theme::layout::panel::POPOVER_MARGIN;
++    let bar = ZOOM_BAR + 2.0 * crate::primitives::controls::POPOVER_BORDER;
++    (ZOOM_WIDTH + 2.0 * PAGE_MARGIN, bar + 2.0 * margin)
++}
++
+ pub fn zoom_rect(c: &Chrome, page: Rect, sidebar_toggle: bool) -> Rect {
+     let place = popover_place(
+         c,
+diff --git a/crates/ardia-ui/src/window/browser_window.rs b/crates/ardia-ui/src/window/browser_window.rs
+index 66d5dd3f005..e9fbd9d5633 100644
+--- a/crates/ardia-ui/src/window/browser_window.rs
++++ b/crates/ardia-ui/src/window/browser_window.rs
+@@ -5791,7 +5791,7 @@ impl BrowserWindowView {
+         }
+         self.sync_toolbar_field_hover(toolbar_address_visible, &shown_tabs, window, cx);
+         let report_sheet = self.report_sheet(window, cx);
+-        self.ui.zoom_bubble = self.site.zoom_bubble();
++        self.note_zoom_owner();
+         self.ui.note_window(window);
+         let ui = &self.ui;
+         let kept = self.sidebar_state.clone();
+@@ -5900,7 +5900,7 @@ impl BrowserWindowView {
+         let site_panels = crate::popovers::closing::site_panels(
+             self.window_id.as_str(),
+             presentation.gpui,
+-            active.as_ref().map(|tab| &tab.id),
++            self.panel_owner(presentation.gpui, active_id.as_ref()),
+             presentation.gpui.and_then(site_anchor),
+             self.site
+                 .panel_animation(presentation.gpui, presentation.immediate),
+diff --git a/crates/ardia-ui/src/window/browser_window/overlay_claims.rs b/crates/ardia-ui/src/window/browser_window/overlay_claims.rs
+index 4df065d30c1..9fd20d8bd7a 100644
+--- a/crates/ardia-ui/src/window/browser_window/overlay_claims.rs
++++ b/crates/ardia-ui/src/window/browser_window/overlay_claims.rs
+@@ -138,11 +138,13 @@ impl BrowserWindowView {
+             })
+             .collect();
+         let panels = sources.site_panels;
+-        let zoom_shown = [&panels.leaving, &panels.active]
++        let zoom = [&panels.active, &panels.leaving]
+             .into_iter()
+             .flatten()
+-            .any(|(panel, _)| panel.popover == Popover::Zoom);
+-        if zoom_shown && chrome.active.is_some() {
++            .find(|(panel, _)| panel.popover == Popover::Zoom);
++        if let Some((panel, _)) = zoom.filter(|_| chrome.active.is_some()) {
++            let anchor = crate::site::render::toolbar_button_anchor(chrome, &panel.popover);
++            let page = self.site_panel_page(chrome, page, &panel.popover, &panel.owner, anchor);
+             claims.push(StageClaim {
+                 key: StageKey::Zoom,
+                 rect: crate::site::render::zoom_rect(chrome, page, sources.sidebar_toggle),
+diff --git a/crates/ardia-ui/src/window/browser_window/toolbar_popovers.rs b/crates/ardia-ui/src/window/browser_window/toolbar_popovers.rs
+index 02ad8e92f09..715c9e73c74 100644
+--- a/crates/ardia-ui/src/window/browser_window/toolbar_popovers.rs
++++ b/crates/ardia-ui/src/window/browser_window/toolbar_popovers.rs
+@@ -36,6 +36,39 @@ impl BrowserWindowView {
+         }
+     }
+ 
++    pub(super) fn site_panel_page(
++        &self,
++        c: &Chrome,
++        page: Rect,
++        popover: &Popover,
++        owner: &TabId,
++        anchor: Option<Rect>,
++    ) -> Rect {
++        if *popover != Popover::Zoom || anchor.is_some() {
++            return page;
++        }
++        self.zoom_page(c, page, owner, crate::site::render::zoom_room())
++    }
++
++    pub(super) fn note_zoom_owner(&mut self) {
++        let clicked = matches!(&self.ui.toolbar_popover, Some((_, Popover::Zoom, _)));
++        let zoomed = self.site.zoom_target().filter(|_| !clicked);
++        let pane = zoomed.filter(|tab| self.shown_split_panes().contains(tab));
++        self.ui.zoom_pane = pane.cloned();
++        self.ui.zoom_bubble = self.site.zoom_bubble();
++    }
++
++    pub(super) fn panel_owner<'a>(
++        &'a self,
++        popover: Option<&Popover>,
++        active: Option<&'a TabId>,
++    ) -> Option<&'a TabId> {
++        let zoomed = self.ui.zoom_pane.as_ref();
++        zoomed
++            .filter(|_| popover == Some(&Popover::Zoom))
++            .or(active)
++    }
++
+     pub(super) fn copy_tab_url_by_id(
+         &mut self,
+         tab: &TabId,
+@@ -276,11 +309,14 @@ impl SiteLayerContext<'_> {
+         anchor: Option<Rect>,
+         open: bool,
+     ) -> Option<gpui::AnyElement> {
++        let page = self
++            .view
++            .site_panel_page(self.chrome, self.page, popover, owner, anchor);
+         self.state.tab(owner.as_str()).and_then(|tab| {
+             crate::site::render::popover_layer(
+                 self.chrome,
+                 &self.view.site,
+-                self.page,
++                page,
+                 tab,
+                 popover,
+                 self.sidebar_toggle,
+diff --git a/crates/ardia-ui/src/window/chrome.rs b/crates/ardia-ui/src/window/chrome.rs
+index 4446188ce00..0587484884a 100644
+--- a/crates/ardia-ui/src/window/chrome.rs
++++ b/crates/ardia-ui/src/window/chrome.rs
+@@ -33,6 +33,7 @@ pub struct ChromeUi {
+     )>,
+     pub url_buttons_hover: bool,
+     pub zoom_bubble: bool,
++    pub zoom_pane: Option<TabId>,
+     pub overlay_closed_epoch: u64,
+     pub edge: bool,
+     pub peek_hover: bool,
+@@ -64,6 +65,7 @@ impl ChromeUi {
+             toolbar_popover,
+             url_buttons_hover,
+             zoom_bubble,
++            zoom_pane,
+             overlay_closed_epoch,
+             edge,
+             peek_hover,
+@@ -86,6 +88,7 @@ impl ChromeUi {
+             && *toolbar_popover == other.toolbar_popover
+             && *url_buttons_hover == other.url_buttons_hover
+             && *zoom_bubble == other.zoom_bubble
++            && *zoom_pane == other.zoom_pane
+             && *overlay_closed_epoch == other.overlay_closed_epoch
+             && *edge == other.edge
+             && *peek_hover == other.peek_hover
