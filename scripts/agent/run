@@ -40,6 +40,7 @@
 #                    when it passes, a --host run (rsync) whatever its status if the command made or changed it;
 #                    target/… is read from that slot's CARGO_TARGET_DIR only when the command passes and wrote it.
 #   --timeout SECS   how long to wait for the CI or --host run (default 5400). Run this with run_in_background.
+# Before a CI run it waits while a release holds the machines (scripts/agent/ci-lane).
 # The wait reads this Mac's shared CI status cache (scripts/agent/ci-status), so it costs no GitHub calls of its own;
 # only when the cache can't answer does it ask GitHub, after 60 s and then every 30 s (AC_RUN_FIRST_POLL, AC_RUN_POLL):
 # every agent shares one GitHub API budget of 5,000 calls an hour.
@@ -632,6 +633,7 @@ if ((try_macs == 1)); then
   ci_or_wait_here
 fi
 say "$blocked; sending it to CI"
+[[ ! -x "$here/ci-lane" ]] || "$here/ci-lane" wait || say "couldn't check whether a release holds CI; going on"
 branch="agent-check/$nonce"
 push_snapshot() { git push -q --no-verify origin "$commit:refs/heads/$branch" 2>&1; }
 if ! push_error=$(push_snapshot) && ! push_error=$(push_snapshot); then

@@ -999,3 +999,22 @@ test("--host honours the caller's ARDIA_WARM_SEED=0 on the other Mac and seeds i
   assert.equal(seeded.status, 0, seeded.stderr);
   assert.equal(readFileSync(join(slotTarget, "debug", "lib.rlib"), "utf8"), "warm");
 });
+
+test("a CI run waits for the release lane before it pushes or dispatches anything", { skip: !canLock && "needs lockf or flock" }, () => {
+  const lane = join(repo, "scripts", "agent", "ci-lane");
+  const seen = join(scratch, "lane-seen");
+  const ghBefore = logSize(ghLog);
+  writeFileSync(lane, `#!/bin/bash\n[ "$1" = wait ] || exit 9\ngit ls-remote origin "refs/heads/agent-check/*" > "${seen}"\nwc -c < "${ghLog}" >> "${seen}"\n`);
+  chmodSync(lane, 0o755);
+  try {
+    const result = spawnSync(runScript, ["--ci", "--", "true"], { cwd: repo, env: env({ FAKE_GH_SIGNED_IN: "1", FAKE_GH_CONCLUSION: "success" }), encoding: "utf8", timeout: 60_000 });
+    assert.equal(result.status, 0, result.stderr);
+    const log = logTail(ghLog, ghBefore);
+    assert.match(log, /dispatches/);
+    const before = Number(readFileSync(seen, "utf8").trim().split("\n").at(-1)) - ghBefore;
+    assert.doesNotMatch(log.slice(0, before), /dispatches/);
+    assert.doesNotMatch(readFileSync(seen, "utf8"), /agent-check/);
+  } finally {
+    rmSync(lane, { force: true });
+  }
+});
