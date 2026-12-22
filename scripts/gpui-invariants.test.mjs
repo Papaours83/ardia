@@ -248,9 +248,9 @@ test("a Wayland frame sent to a lost device isn't shown, and a recovered device 
 test("macOS attached tests wait for a drawable before asserting a draw, and wait for events instead of a short budget", () => {
   const attached = "third_party/gpui/gpui_platform/tests/attached_macos.rs";
   const files = [attached, ...rust("third_party/gpui/gpui_platform/tests/macos")];
-  const poolCheck = "own_window_fades_a_material_and_its_content_as_one_layer";
+  const poolChecks = ["own_window_fades_a_material_and_its_content_as_one_layer", "a_draw_waits_out_a_late_fetch_thread_but_not_a_used_up_drawable_pool"];
   for (const path of files) {
-    const fns = rustFns(withoutComments(read(path))).filter((fn) => fn.name !== poolCheck);
+    const fns = rustFns(withoutComments(read(path))).filter((fn) => !poolChecks.includes(fn.name));
     assert.doesNotMatch(
       fns.map((fn) => fn.body).join("\n"),
       /assert!\(\s*[a-z_]+\.draw\(/,
@@ -891,7 +891,8 @@ test("consecutive macOS chrome frames leave the drawable pool available", () => 
   const fade = rustFns(source).find((fn) => fn.name === "own_window_fades_a_material_and_its_content_as_one_layer").body;
   const timed = fade.slice(fade.indexOf("let fade_frames"));
   assert.equal(matches(timed, /(window\.draw)\(/g).length, 1);
-  assert.doesNotMatch(timed, /wait_for_last_frame|CATransaction|run_main_queue_until/);
+  assert.doesNotMatch(timed, /wait_for_last_frame|CATransaction|run_main_queue_until|\bdrawn\(|wait_for_drawable\(/, "a wait for a free drawable would hide a used-up pool");
+  assert.match(timed, /wait_for_drawable_fetch_to_start\(&\*window\)[\s\S]*?let started = std::time::Instant::now\(\);[\s\S]*?window\.draw\(/, "only the fetch thread's start is waited for, and outside the measured time");
   assert.match(timed, /fade_frames\(false\)[\s\S]*?fade_frames\(true\)[\s\S]*?composited\("frames"\) - before, 18[\s\S]*?"unavailable_drawables"\], 0/);
   const pressure = rustFns(read("third_party/gpui/gpui_apple/src/metal_renderer.rs")).find((fn) => fn.name === "consecutive_chrome_frames_share_the_last_available_drawable").body;
   assert.match(pressure, /1\.\.layer\.maximumDrawableCount\(\)[\s\S]*?layer\.nextDrawable\(\)[\s\S]*?for _ in 0\.\.6[\s\S]*?renderer\.draw\(/);

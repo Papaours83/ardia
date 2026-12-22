@@ -4817,6 +4817,23 @@ pub(crate) fn wait_for_drawable(window: &dyn PlatformWindow) -> Result<()> {
 }
 
 #[cfg(feature = "test-support")]
+pub(crate) fn wait_for_drawable_fetch_to_start(window: &dyn PlatformWindow) -> Result<()> {
+    const HANG_GUARD: std::time::Duration = std::time::Duration::from_secs(30);
+    let state = test_window_state(window)?;
+    let state = state.lock();
+    let frame_drawable::Fetch::Layer(layer) = frame_drawable::layer_to_fetch(&state) else {
+        return Ok(());
+    };
+    anyhow::ensure!(
+        state
+            .drawable_acquisition
+            .wait_for_fetch_start(layer, std::time::Instant::now() + HANG_GUARD),
+        "the drawable fetch never started"
+    );
+    Ok(())
+}
+
+#[cfg(feature = "test-support")]
 pub(crate) fn stall_gpu_queue(window: &dyn PlatformWindow) -> Result<renderer::GpuQueueStall> {
     test_window_state(window)?.lock().renderer.stall_gpu_queue()
 }

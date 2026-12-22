@@ -130,6 +130,7 @@ mod macos {
             own_window_presents_material_changes_with_the_transaction();
             moving_chrome_uses_one_presentation_clock();
             a_draw_while_its_drawable_is_still_being_fetched_draws_nothing_until_it_lands();
+            a_draw_waits_out_a_late_fetch_thread_but_not_a_used_up_drawable_pool();
             own_window_presents_native_view_motion_with_the_transaction();
             classic_window_glass_pins_its_window_side_until_the_next_frame();
             own_window_presents_each_layout_with_its_frame_behind_a_stalled_gpu();
@@ -225,6 +226,7 @@ mod macos {
         own_window_presents_material_changes_with_the_transaction();
         moving_chrome_uses_one_presentation_clock();
         a_draw_while_its_drawable_is_still_being_fetched_draws_nothing_until_it_lands();
+        a_draw_waits_out_a_late_fetch_thread_but_not_a_used_up_drawable_pool();
         own_window_presents_native_view_motion_with_the_transaction();
         own_window_shows_fading_materials_at_their_own_alpha();
         own_window_fades_a_material_and_its_content_as_one_layer();
@@ -3636,6 +3638,62 @@ mod macos {
         assert_eq!(unavailable(), 1);
     }
 
+    fn a_draw_waits_out_a_late_fetch_thread_but_not_a_used_up_drawable_pool() {
+        let platform = MacPlatform::new_attached();
+        let window = platform
+            .open_window(
+                WindowHandle::<Blank>::new(WindowId::from(145)).into(),
+                window_params(None),
+            )
+            .expect("a window");
+        let mut scene = Scene::default();
+        scene.insert_primitive(solid_quad(scaled(20., 20., 40., 40.), gpui::red()));
+        scene.finish();
+        assert!(
+            drawn(&*window, &scene),
+            "first draw: {}",
+            window.debug_state()
+        );
+        let unavailable = || window.debug_state()["renderer"]["unavailable_drawables"].clone();
+        let fetch_started = || {
+            gpui_macos::wait_for_drawable_fetch_to_start(&*window).expect("the fetch thread runs")
+        };
+        let hold_with_none_out = || {
+            gpui_macos::wait_for_drawable(&*window).expect("the last fetch lands");
+            gpui_macos::hold_drawable_fetches(&*window).expect("hold the next fetch")
+        };
+
+        let hold = hold_with_none_out();
+        let late_thread = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            drop(hold);
+        });
+        fetch_started();
+        assert!(
+            window.draw(&scene),
+            "a late thread costs no frame: {}",
+            window.debug_state()
+        );
+        assert_eq!(unavailable(), 0);
+        late_thread.join().expect("the thread lets the fetch go");
+
+        drop(hold_with_none_out());
+        let layer = metal_layer(&*window);
+        let limit: usize = unsafe { msg_send![layer, maximumDrawableCount] };
+        let taken: Vec<Retained<AnyObject>> = (0..limit)
+            .map_while(|_| unsafe { msg_send![layer, nextDrawable] })
+            .collect();
+        assert!(!taken.is_empty(), "the test takes the pool's drawables");
+        fetch_started();
+        assert!(
+            !window.draw(&scene),
+            "a used-up pool still fails the draw: {}",
+            window.debug_state()
+        );
+        assert_eq!(unavailable(), 1);
+        drop(taken);
+    }
+
     fn moving_chrome_uses_one_presentation_clock() {
         let platform = MacPlatform::new_attached();
         let mut params = window_params(None);
@@ -4439,6 +4497,8 @@ mod macos {
                     } else {
                         Look::PerElement(alpha)
                     });
+                    gpui_macos::wait_for_drawable_fetch_to_start(&*window)
+                        .expect("the fetch thread runs");
                     let started = std::time::Instant::now();
                     assert!(
                         window.draw(&scene),

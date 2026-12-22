@@ -109,25 +109,61 @@ impl<T> Default for Acquisition<T> {
 }
 
 #[cfg(feature = "test-support")]
+#[derive(Default)]
+struct FetchStarts {
+    held: bool,
+    waiting: usize,
+}
+
+#[cfg(feature = "test-support")]
 #[derive(Clone, Default)]
-pub(super) struct FetchGate(Arc<(Mutex<bool>, Condvar)>);
+pub(super) struct FetchGate(Arc<(Mutex<FetchStarts>, Condvar)>);
+
+#[cfg(feature = "test-support")]
+struct WaitingFetch(FetchGate);
 
 #[cfg(feature = "test-support")]
 impl FetchGate {
-    fn pass(&self) {
-        let mut held = self.0.0.lock();
-        while *held {
-            self.0.1.wait(&mut held);
-        }
+    fn expect_fetch(&self) -> WaitingFetch {
+        self.0.0.lock().waiting += 1;
+        WaitingFetch(self.clone())
     }
 
     fn hold(&self) {
-        *self.0.0.lock() = true;
+        self.0.0.lock().held = true;
     }
 
     pub(super) fn release(&self) {
-        *self.0.0.lock() = false;
+        self.0.0.lock().held = false;
         self.0.1.notify_all();
+    }
+
+    fn wait_until_started(&self, deadline: Instant) -> bool {
+        let mut starts = self.0.0.lock();
+        while starts.waiting > 0 {
+            if self.0.1.wait_until(&mut starts, deadline).timed_out() {
+                return starts.waiting == 0;
+            }
+        }
+        true
+    }
+}
+
+#[cfg(feature = "test-support")]
+impl WaitingFetch {
+    fn start(self) {
+        let mut starts = self.0.0.0.lock();
+        while starts.held {
+            self.0.0.1.wait(&mut starts);
+        }
+    }
+}
+
+#[cfg(feature = "test-support")]
+impl Drop for WaitingFetch {
+    fn drop(&mut self) {
+        self.0.0.0.lock().waiting -= 1;
+        self.0.0.1.notify_all();
     }
 }
 
@@ -254,14 +290,14 @@ impl Acquisition {
         }
         let worker = LayerRequest(layer.retain());
         #[cfg(feature = "test-support")]
-        let gate = self.gate.clone();
+        let waiting = self.gate.expect_fetch();
         Some(Prefetched {
             layer: layer.retain(),
             size,
             format,
             request: self.start(move || {
                 #[cfg(feature = "test-support")]
-                gate.pass();
+                waiting.start();
                 worker.acquire()
             })?,
         })
@@ -272,6 +308,12 @@ impl Acquisition {
         self.cancel_prefetch();
         self.gate.hold();
         self.gate.clone()
+    }
+
+    #[cfg(feature = "test-support")]
+    pub(super) fn wait_for_fetch_start(&self, layer: &CAMetalLayer, deadline: Instant) -> bool {
+        self.prefetch(layer);
+        self.gate.wait_until_started(deadline)
     }
 
     #[cfg(feature = "test-support")]
