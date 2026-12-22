@@ -566,7 +566,11 @@ impl AppCoordinator {
     }
 
     pub fn save_before_the_session_ends(&self) {
-        if !self.flush() {
+        let deadline = std::time::Instant::now() + SHUTDOWN_FLUSH;
+        let session = self.store.flush_before_quit(SHUTDOWN_FLUSH);
+        let state_files =
+            ardia_fs::durable::flush(deadline.saturating_duration_since(std::time::Instant::now()));
+        if !(session && state_files) {
             log::warn!("not everything was saved before the system session ends");
         }
     }
