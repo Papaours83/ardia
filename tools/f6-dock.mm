@@ -91,10 +91,6 @@ int main() {
     [NSApplication sharedApplication];
     [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
     auto side = Find<void (*)(int, int)>("CoreDockSetOrientationAndPinning");
-    auto hide = Find<void (*)(Boolean)>("CoreDockSetAutoHideEnabled");
-    auto size = Find<void (*)(float)>("CoreDockSetTileSize");
-    auto bar = Find<int (*)(int, bool)>("SLSSetMenuBarAutohideEnabled");
-    auto connection = Find<int (*)()>("SLSMainConnectionID");
     auto note = ^(NSNotification* n) { auto now = Look(); Say("NOTICE " + std::string(n.name.UTF8String) + ", now " + Areas()); Say("  since the last look: " + Compare(kept, now)); kept = now; };
     [NSNotificationCenter.defaultCenter addObserverForName:NSApplicationDidChangeScreenParametersNotification object:nil queue:nil usingBlock:note];
     [NSWorkspace.sharedWorkspace.notificationCenter addObserverForName:NSWorkspaceActiveSpaceDidChangeNotification object:nil queue:nil usingBlock:note];
@@ -155,17 +151,17 @@ int main() {
       {"Dock to the left", ^{ if (side) side(3, 2); }},
       {"Dock to the right", ^{ if (side) side(4, 2); }},
       {"Dock to the bottom", ^{ if (side) side(2, 2); }},
-      {"Dock bigger", ^{ if (size) size(1.0f); }},
-      {"Dock hides itself", ^{ if (hide) hide(true); }},
-      {"Dock stays again", ^{ if (hide) hide(false); }},
-      {"menu bar hides itself", ^{ if (bar && connection) bar(connection(), true); }},
-      {"menu bar stays again", ^{ if (bar && connection) bar(connection(), false); }},
+      {"Dock bigger", ^{ system("osascript -e 'tell application \"System Events\" to set dock size of dock preferences to 1' 2>&1 &"); }},
+      {"Dock hides itself", ^{ system("osascript -e 'tell application \"System Events\" to set autohide of dock preferences to true' 2>&1 &"); }},
+      {"Dock stays again", ^{ system("osascript -e 'tell application \"System Events\" to set autohide of dock preferences to false' 2>&1 &"); }},
+      {"menu bar hides itself", ^{ system("osascript -e 'tell application \"System Events\" to set autohide menu bar of dock preferences to true' 2>&1 &"); }},
+      {"menu bar stays again", ^{ system("osascript -e 'tell application \"System Events\" to set autohide menu bar of dock preferences to false' 2>&1 &"); }},
       {"second screen", ^{ add(7, 1920, 1080); resize(1920, 1080); }},
       {"second screen gets another resolution", ^{ resize(1280, 720); }},
       {"second screen back to the first resolution", ^{ resize(1920, 1080); }},
       {"Dock to the second screen", ^{
         CGRect on = CGDisplayBounds(second.displayID);
-        for (int i = 0; i < 60; i++) dispatch_after(dispatch_time(DISPATCH_TIME_NOW, i * 40 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{ MoveTo(CGPointMake(CGRectGetMidX(on), i < 5 ? CGRectGetMidY(on) : CGRectGetMaxY(on) - 1)); });
+        for (int i = 0; i < 90; i++) dispatch_after(dispatch_time(DISPATCH_TIME_NOW, i * 30 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{ MoveTo(CGPointMake(CGRectGetMidX(on), i < 5 ? CGRectGetMidY(on) : CGRectGetMaxY(on) - 1)); });
       }},
       {"second screen gone", ^{ second = nil; }},
       {"another monitor of the same size", ^{ add(8, 1920, 1080); resize(1920, 1080); }},
