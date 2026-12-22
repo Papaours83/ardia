@@ -122,7 +122,7 @@ async function scene() {
   await ask("tabs.navigate", { tab: tab.id, url: `${site}/first` });
   await until(async () => (await read()).title === "First page: empty", 20, "the first page");
   await wait(1000);
-  await click(560, 380);
+  await click(730, 495);
   await wait(500);
   x("type", "--delay", 80, "works");
   await wait(1000);
@@ -130,25 +130,30 @@ async function scene() {
   shot("first");
   check(control === "First page: works", `Control: typing on a page works, its title is ${JSON.stringify(control)}`);
   await at(8);
-  caption("2. Load a slow page and open Downloads meanwhile");
-  await ask("tabs.navigate", { tab: tab.id, url: `${site}/slow` });
+  caption("2. Type an address, press Enter, open Downloads while it loads");
+  x("key", "ctrl+l");
+  await wait(700);
+  x("type", "--delay", 40, `${site.slice(7)}/slow`);
+  await wait(700);
+  shot("address");
+  x("key", "Return");
   await until(() => release, 15, "the slow request");
   await wait(500);
   x("key", "ctrl+j");
   await wait(1500);
   shot("popover");
-  await at(12);
+  await at(14);
   caption("3. The slow page finishes under Downloads");
   release();
   await until(async () => (await read()).title === "Slow page: empty", 20, "the slow page");
   await wait(1500);
   shot("finished");
-  await at(16);
+  await at(18);
   caption("4. Close Downloads with Escape");
   x("key", "Escape");
   await wait(1500);
   shot("closed");
-  await at(19);
+  await at(21);
   caption("5. Type, without clicking the page");
   x("type", "--delay", 120, "hello");
   await wait(1500);
@@ -157,7 +162,7 @@ async function scene() {
   const works = typed === "Slow page: hello";
   check(works === (side === "after"), `Typing after Downloads closes: the page's title is ${JSON.stringify(typed)}`);
   caption(`5. Type, without clicking the page: ${works ? "it arrives" : "nothing arrives"}`);
-  await at(24);
+  await at(26);
 }
 
 let recorder = null;
